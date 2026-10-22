@@ -35,6 +35,10 @@ const int kNeighbourhoodRadius = 4;
 const int kNeighbourhoodStride = 2;
 const int kNeighbourhoodMin = 5;
 const int kNeighbourhoodLimit = 3 * 32;
+// A cell at least 2 of whose 8 direct neighbours agree with it (within the same limit) stays: an
+// object moving against its surroundings, a railing post 3 cells wide in front of a far city
+// (Alyx, 2026-10-22), is a minority in the 9x9 window but agrees with itself.
+const int kNeighbourhoodAgree = 2;
 // Check repetitive patterns (kPatternCheck): the surroundings' median from the reliable cells up to
 // 8 away (every second one), searched again +-6 pixels around it; the cell follows it when that
 // matches within 2x (+1/255) of its own vector, an unreliable cell takes it when it matches within
@@ -42,6 +46,22 @@ const int kNeighbourhoodLimit = 3 * 32;
 const int kPatternRadius = 8;
 const int kPatternStride = 4;
 const int kPatternPasses = 4;
+// A reliable cell only follows the prior when its own vector is a pattern period off: one period
+// further on either side matches within 3x (+1/255) of its own vector too. A railing post moving
+// against the city behind it (Alyx, 2026-10-22) matched the background prior within 2x where it is
+// plain, and was dragged along with the background.
+const char kPatternPeriodRatio[] = "3.0";
+// A flat cell takes the motion of a reliable cell up to 2 away when that matches at least 20 %
+// better than the prior: the plain inside of a post moves with its edges.
+const int kPatternFlatRadius = 2;
+const char kPatternFlatRatio[] = "0.8";
+// A frame where fewer than 30 % of the vectors on cells with structure pass the forward-backward
+// check (usually 60-70 %, 39 % at the fastest in Subnautica) is a cut and goes out with head
+// rotation only; below 50 % it is logged, to tune this on real cuts. With under 5 % of the cells
+// structured there is too little to tell.
+const double kCutPassedShare = 0.30;
+const double kCutLogShare = 0.50;
+const uint64_t kCutMinCellsPercent = 5;
 
 // Motion choice: what it needs from outside (SetPoseHistory, SetViewTangents).
 std::mutex g_choiceMutex;
@@ -437,11 +457,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             m++;
         }
     }
-    int4 o = int4(UNRELIABLE, 0, n | (checked << 16), 0);
+    // .z: the vectors that passed, 0x8000 on a flat cell, the vectors checked << 16.
+    const bool flat = contrast[id.xy] < flatContrast;
+    int4 o = int4(UNRELIABLE, 0, n | (flat ? 0x8000 : 0) | (checked << 16), 0);
     if (n == 0 || 2 * m <= n) {
         // None passed, or no group holds the majority.
         o.w = 1;
-    } else if (contrast[id.xy] < flatContrast) {
+    } else if (flat) {
         o.w = 2;
     } else {
         o.x = Quantize(clamp(sx * scale / m, -32767, 32767));
@@ -452,7 +474,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 )";
     // Setting "check against the surroundings", after kCellVectors: a reliable cell more than NBL
     // (S10.5) off the median of the reliable cells around it (NBR cells each way, every NBS-th, the
-    // same eye) is made unreliable (w 3). On repetitive patterns the flow often matches a period
+    // same eye) is made unreliable (w 3), unless NBAGREE of its direct neighbours agree with it. On
+    // repetitive patterns the flow often matches a period
     // off, and those cells disagree with the floor or wall they lie on (2026-10-16, Subnautica's
     // grated floors). As NeighbourhoodCheckOnCpu.
     static const char kNeighbourhoodCheck[] = R"(
@@ -496,7 +519,16 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if (lx <= r && r < lx + ex) mx = vx[i];
                 if (ly <= r && r < ly + ey) my = vy[i];
             }
-            if (abs(c.x - mx) > NBL || abs(c.y - my) > NBL) {
+            int agree = 0;
+            for (int ay = -1; ay <= 1; ay++) {
+                for (int ax = -1; ax <= 1; ax++) {
+                    const int x = int(id.x) + ax, y = int(id.y) + ay;
+                    if ((ax == 0 && ay == 0) || x < x0 || x >= x1 || y < 0 || y >= int(gh)) continue;
+                    const int4 o = cellsIn.Load(int3(x, y, 0));
+                    if (o.x != UNRELIABLE && abs(o.x - c.x) <= NBL && abs(o.y - c.y) <= NBL) agree++;
+                }
+            }
+            if (agree < NBAGREE && (abs(c.x - mx) > NBL || abs(c.y - my) > NBL)) {
                 c.x = UNRELIABLE;
                 c.y = 0;
                 c.w = 3;
@@ -720,7 +752,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     // the prior; the frames are matched again around it (+-6 px in 2 px steps, then +-1 px: the
     // cell's gray texels and one around, the older frame sampled at the vector). A reliable cell
     // off the prior takes the match when it is within 2x (+1/255) of its own vector's, which a
-    // repetitive pattern always is (w 4); an unreliable cell takes it within 8/255 (w 5). Vectors:
+    // repetitive pattern always is, and one period further matches as well (PTPERIOD, w 4); an
+    // unreliable cell takes it within 8/255, a flat one the best of it and the reliable cells
+    // around (PTFR, PTFRATIO) (w 5). Vectors:
     // the newer frame's texel p is the older frame's p + v (S10.5 picture pixels).
     static const char kPatternCheck[] = R"(
 Texture2D<int4> cellsIn : register(t0);
@@ -832,8 +866,29 @@ void main(uint3 id : SV_DispatchThreadID) {
     const int2 turn = int2(round(-rotation.Load(int3(cell, 0)) * 32.0));
     if (haveLocal) {
         if (c.w == 2) {
-            // Flat: nothing to match, the surroundings' motion as it is.
-            c.xy = local;
+            // Flat: the surroundings' motion, or a reliable cell's around it that matches clearly
+            // better (the cell's texels and one around, so the older frame at the vector shows
+            // whether the plain area is still there). The median as it is: searching around it cost
+            // most of this check's time and found nothing a plain area could show.
+            float2 bestV = float2(local) / 32.0;
+            float best = Cost(cell, bestV, tw, th);
+            const int half = int(gw) / 2;
+            const int x0 = cell.x < half ? 0 : half, x1 = cell.x < half ? half : int(gw);
+            for (int dy = -PTFR; dy <= PTFR; dy++) {
+                for (int dx = -PTFR; dx <= PTFR; dx++) {
+                    const int x = cell.x + dx, y = cell.y + dy;
+                    if (x < x0 || x >= x1 || y < 0 || y >= int(gh)) continue;
+                    const int4 o = cellsIn.Load(int3(x, y, 0));
+                    if (o.x == UNRELIABLE || Near(o.xy, int2(round(bestV * 32.0)))) continue;
+                    const float cost = Cost(cell, float2(o.xy) / 32.0, tw, th);
+                    if (cost < best * PTFRATIO) {
+                        best = cost;
+                        bestV = float2(o.xy) / 32.0;
+                    }
+                }
+            }
+            c.x = Quantize(int(round(bestV.x * 32.0)));
+            c.y = Quantize(int(round(bestV.y * 32.0)));
             c.w = 5;
         } else {
             const bool checkLocal = !reliable || !Near(c.xy, local);
@@ -850,9 +905,17 @@ void main(uint3 id : SV_DispatchThreadID) {
                 // where the head also moved (parallax) it is a few pixels off, and in weak texture a
                 // looser bound would take it.
                 const float own = reliable ? Cost(cell, float2(c.xy) / 32.0, tw, th) : 0.0;
-                const bool take = reliable
+                bool take = reliable
                     ? best <= own * (useTurn ? 1.25 : 2.0) + 1.0 / 255.0
                     : best <= 8.0 / 255.0;
+                if (take && reliable) {
+                    // A pattern repeats: one period further on either side matches too. An object
+                    // moving against its surroundings does not.
+                    const float2 ownV = float2(c.xy) / 32.0;
+                    const float2 d = ownV - bestV;
+                    const float period = min(Cost(cell, bestV - d, tw, th), Cost(cell, ownV + d, tw, th));
+                    take = period <= own * PTPERIOD + 1.0 / 255.0;
+                }
                 if (take) {
                     c.x = Quantize(int(round(bestV.x * 32.0)));
                     c.y = Quantize(int(round(bestV.y * 32.0)));
@@ -881,6 +944,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     const std::string nbrText = std::to_string(kNeighbourhoodRadius), nbsText = std::to_string(kNeighbourhoodStride);
     const std::string nblText = std::to_string(kNeighbourhoodLimit), nbminText = std::to_string(kNeighbourhoodMin);
     const std::string ptrText = std::to_string(kPatternRadius), ptsText = std::to_string(kPatternStride);
+    const std::string nbaText = std::to_string(kNeighbourhoodAgree), ptfrText = std::to_string(kPatternFlatRadius);
     struct Macro {
         const char* name;
         const char* definition;
@@ -891,7 +955,9 @@ void main(uint3 id : SV_DispatchThreadID) {
                              { "AGREE", agreeText.c_str() },          { "NBR", nbrText.c_str() },
                              { "NBS", nbsText.c_str() },              { "NBL", nblText.c_str() },
                              { "NBMIN", nbminText.c_str() },          { "PTR", ptrText.c_str() },
-                             { "PTS", ptsText.c_str() },
+                             { "PTS", ptsText.c_str() },              { "NBAGREE", nbaText.c_str() },
+                             { "PTPERIOD", kPatternPeriodRatio },    { "PTFR", ptfrText.c_str() },
+                             { "PTFRATIO", kPatternFlatRatio },
                              { nullptr, nullptr } };
     auto build = [&](const char* source, size_t size, const char* name, ComPtr<ID3D11ComputeShader>& shader) {
         ComPtr<ID3DBlob> code, errors;
@@ -1447,8 +1513,13 @@ bool PyroWaveMotion::CellsOnGpu() {
             const size_t i = 2 * (size_t(gy) * m_gridWidth + gx);
             m_grid[i] = int16_t(c[0]);
             m_grid[i + 1] = int16_t(c[1]);
-            m_statConsistentVectors += c[2] & 0xffff;
+            m_statConsistentVectors += c[2] & 0x7fff;
             m_statVectors += uint32_t(c[2]) >> 16;
+            if ((c[2] & 0x8000) == 0) {
+                m_cutConsistent += c[2] & 0x7fff;
+                m_cutVectors += uint32_t(c[2]) >> 16;
+                m_cutCells++;
+            }
             m_statInconsistentCells += c[3] == 1;
             m_statFlatCells += c[3] == 2;
             m_statNeighbourhoodCells += c[3] == 3;
@@ -1496,8 +1567,22 @@ void PyroWaveMotion::NeighbourhoodCheckOnCpu(std::vector<int16_t>& grid, bool st
             }
             std::nth_element(vx.begin(), vx.begin() + vx.size() / 2, vx.end());
             std::nth_element(vy.begin(), vy.begin() + vy.size() / 2, vy.end());
-            if (std::abs(src[i] - vx[vx.size() / 2]) > kNeighbourhoodLimit
-                || std::abs(src[i + 1] - vy[vy.size() / 2]) > kNeighbourhoodLimit) {
+            int agree = 0;
+            for (int ay = -1; ay <= 1; ay++) {
+                for (int ax = -1; ax <= 1; ax++) {
+                    const int x = gx + ax, y = gy + ay;
+                    if ((ax == 0 && ay == 0) || x < x0 || x >= x1 || y < 0 || y >= m_gridHeight) {
+                        continue;
+                    }
+                    const size_t j = 2 * (size_t(y) * m_gridWidth + x);
+                    agree += src[j] != PyroWaveStripes::MotionUnreliable
+                        && std::abs(src[j] - src[i]) <= kNeighbourhoodLimit
+                        && std::abs(src[j + 1] - src[i + 1]) <= kNeighbourhoodLimit;
+                }
+            }
+            if (agree < kNeighbourhoodAgree
+                && (std::abs(src[i] - vx[vx.size() / 2]) > kNeighbourhoodLimit
+                    || std::abs(src[i + 1] - vy[vy.size() / 2]) > kNeighbourhoodLimit)) {
                 grid[i] = PyroWaveStripes::MotionUnreliable;
                 grid[i + 1] = 0;
                 if (stats) m_statNeighbourhoodCells++;
@@ -1526,9 +1611,13 @@ bool PyroWaveMotion::CellsOnCpu(std::vector<int16_t>& grid, bool stats) {
     const int k = m_cellPixels / (m_flowGrid * m_scale);
     const int agree = 48 / m_scale;
     std::vector<std::pair<int, int>> v;
+    if (stats) {
+        m_cellPassed.assign(size_t(m_gridWidth) * m_gridHeight, 0);
+        m_cellChecked.assign(size_t(m_gridWidth) * m_gridHeight, 0);
+    }
     for (int gy = 0; gy < m_gridHeight; gy++) {
         for (int gx = 0; gx < m_gridWidth; gx++) {
-            int32_t n = 0;
+            int32_t n = 0, checked = 0;
             v.clear();
             for (int y = gy * k; y < std::min((gy + 1) * k, m_flowHeight); y++) {
                 for (int x = gx * k; x < (gx + 1) * k; x++) {
@@ -1540,6 +1629,7 @@ bool PyroWaveMotion::CellsOnCpu(std::vector<int16_t>& grid, bool stats) {
                         const int16_t* b = vectorAt(backward, bx, by);
                         const float ex = fx + b[0] / 32.0f, ey = fy + b[1] / 32.0f;
                         if (stats) m_statVectors++;
+                        checked++;
                         if (std::sqrt(ex * ex + ey * ey) > std::max(1.0f, 0.15f * std::sqrt(fx * fx + fy * fy))) {
                             continue;
                         }
@@ -1570,7 +1660,11 @@ bool PyroWaveMotion::CellsOnCpu(std::vector<int16_t>& grid, bool stats) {
                     m++;
                 }
             }
-            if (stats) m_statConsistentVectors += n;
+            if (stats) {
+                m_statConsistentVectors += n;
+                m_cellPassed[size_t(gy) * m_gridWidth + gx] = uint8_t(n);
+                m_cellChecked[size_t(gy) * m_gridWidth + gx] = uint8_t(checked);
+            }
             const size_t i = 2 * (size_t(gy) * m_gridWidth + gx);
             if (n == 0 || 2 * m <= n) {
                 grid[i] = PyroWaveStripes::MotionUnreliable;
@@ -1597,6 +1691,11 @@ bool PyroWaveMotion::CellsOnCpu(std::vector<int16_t>& grid, bool stats) {
             );
             for (int gx = 0; gx < m_gridWidth; gx++) {
                 int16_t* cell = &grid[2 * (size_t(gy) * m_gridWidth + gx)];
+                if (stats && row[gx] >= kFlatContrast) {
+                    m_cutConsistent += m_cellPassed[size_t(gy) * m_gridWidth + gx];
+                    m_cutVectors += m_cellChecked[size_t(gy) * m_gridWidth + gx];
+                    m_cutCells++;
+                }
                 if (row[gx] < kFlatContrast && cell[0] != PyroWaveStripes::MotionUnreliable) {
                     cell[0] = PyroWaveStripes::MotionUnreliable;
                     cell[1] = 0;
@@ -1677,6 +1776,7 @@ bool PyroWaveMotion::Collect(
         }
     }
 
+    m_cutVectors = m_cutConsistent = m_cutCells = 0;
     if (m_gpuCells) {
         if (!CellsOnGpu()) {
             return false;
@@ -1703,6 +1803,32 @@ bool PyroWaveMotion::Collect(
         }
     } else if (!CellsOnCpu(m_grid, true)) {
         return false;
+    }
+    // A cut: the picture jumped between the two frames (a game's snap turn by 45 degrees, a
+    // teleport), so few vectors pass the forward-backward check and the rest are guesses. The
+    // in-between then showed pieces of the older view (Alyx, 2026-10-22). Only cells with structure
+    // count: on flat black around a logo the flow finds nothing either way, and those frames were
+    // taken as cuts. On a cut every cell goes out unreliable, which the headset fills with its head
+    // rotation alone; zero vectors would mean content turning against the head (doubled logos).
+    const uint64_t cellCount = uint64_t(m_gridWidth) * m_gridHeight;
+    if (m_cutVectors > 0 && m_cutCells * 100 >= cellCount * kCutMinCellsPercent) {
+        const double passed = double(m_cutConsistent) / double(m_cutVectors);
+        if (passed < kCutPassedShare) {
+            for (size_t i = 0; i < m_grid.size(); i += 2) {
+                m_grid[i] = PyroWaveStripes::MotionUnreliable;
+                m_grid[i + 1] = 0;
+            }
+            m_statCutFrames++;
+        }
+        if (passed < kCutLogShare) {
+            Info(
+                "PyroWave motion vectors: %.0f %% of the vectors on %.0f %% of the cells (not flat) passed the "
+                "forward-backward check%s\n",
+                100.0 * passed,
+                100.0 * double(m_cutCells) / double(cellCount),
+                passed < kCutPassedShare ? ", taken as a cut: head rotation only" : ""
+            );
+        }
     }
     m_rowBuffers.resize(m_gridHeight);
     for (int gy = 0; gy < m_gridHeight; gy++) {
@@ -1967,7 +2093,7 @@ void PyroWaveMotion::ReportIfDue() {
         "PyroWave motion vectors: %llu frames in %.1f s, ready %.2f ms avg %.2f max after the copy, "
         "%llu too late, %.0f KB per frame; cells sent as unreliable: %.0f %% flat, %.0f %% without a "
         "vector passing the forward-backward check or without a majority among them (%.0f %% of all "
-        "vectors passed), %.1f %% off their surroundings, %.1f %% set by the pattern check (head rotation known in %llu frames)\n",
+        "vectors passed), %.1f %% off their surroundings, %.1f %% set by the pattern check (head rotation known in %llu frames), %llu cuts sent with head rotation only\n",
         (unsigned long long)m_statFrames,
         (now - m_statStartMs) / 1000.0,
         m_statReadyMs / frames,
@@ -1979,7 +2105,8 @@ void PyroWaveMotion::ReportIfDue() {
         m_statVectors ? 100.0 * double(m_statConsistentVectors) / double(m_statVectors) : 100.0,
         m_statCells ? 100.0 * double(m_statNeighbourhoodCells) / double(m_statCells) : 0.0,
         m_statCells ? 100.0 * double(m_statPatternCells) / double(m_statCells) : 0.0,
-        (unsigned long long)m_statPatternRotationFrames
+        (unsigned long long)m_statPatternRotationFrames,
+        (unsigned long long)m_statCutFrames
     );
     if (m_statTimed > 0) {
         // Where "ready after the copy" goes: the stages' own GPU time, and the rest of the time from
@@ -2021,6 +2148,7 @@ void PyroWaveMotion::ReportIfDue() {
     m_statNeighbourhoodCells = 0;
     m_statPatternCells = 0;
     m_statPatternRotationFrames = 0;
+    m_statCutFrames = 0;
 }
 
 void PyroWaveMotion::Release() {

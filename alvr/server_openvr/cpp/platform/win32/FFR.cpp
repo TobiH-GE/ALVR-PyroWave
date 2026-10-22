@@ -4,6 +4,8 @@
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
+#include <algorithm>
+
 using Microsoft::WRL::ComPtr;
 using namespace d3d_render_utils;
 
@@ -162,6 +164,54 @@ bool FFR::GetCenterSpan(float lo[2], float hi[2]) {
         const float c2 = (edgeRatio[i] - 1.f) * centerSize[i] + 1.f;
         lo[i] = c0 * (centerShift[i] + 1.f) / c2 * eyeSizeRatio[i];
         hi[i] = (c0 * (centerShift[i] - 1.f) / c2 + 1.f) * eyeSizeRatio[i];
+    }
+    return true;
+}
+
+bool FFR::GetShadingSpans(float fullLo[2], float fullHi[2], float halfLo[2], float halfHi[2]) {
+    float centerSize[2], centerShift[2], edgeRatio[2], eyeSizeRatio[2];
+    if (!GetFoveation(centerSize, centerShift, edgeRatio, eyeSizeRatio)) {
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        const float cs = centerSize[i], s = centerShift[i], e = edgeRatio[i];
+        // CompressAxisAlignedPixelShader.hlsl along one axis: encoded eye UV -> source eye UV.
+        const float c0 = (1.f - cs) / 2.f;
+        const float c1 = (e - 1.f) * c0 * (s + 1.f) / e;
+        const float c2 = (e - 1.f) * cs + 1.f;
+        const float lo = c0 * (s + 1.f) / c2;
+        const float hi = c0 * (s - 1.f) / c2 + 1.f;
+        auto source = [&](float x) {
+            const float center = x * c2 / e + c1;
+            if (x < lo) {
+                const float g1 = x / lo;
+                return g1 * center + (1.f - g1) * x * c2;
+            }
+            if (x > hi) {
+                const float g2 = (1.f - x) / (1.f - hi);
+                return g2 * center + (1.f - g2) * ((x - 1.f) * c2 + 1.f);
+            }
+            return center;
+        };
+        // Source pixels per encoded pixel: the slope, over the eye's size ratio in the encoded
+        // picture (cs + (1 - cs) / e; 1 in the center).
+        const float scale = cs + (1.f - cs) / e;
+        fullLo[i] = halfLo[i] = 1.f;
+        fullHi[i] = halfHi[i] = 0.f;
+        const int steps = 4096;
+        for (int k = 0; k < steps; k++) {
+            const float x0 = float(k) / steps, x1 = float(k + 1) / steps;
+            const float u0 = source(x0), u1 = source(x1);
+            const float ratio = (u1 - u0) / (x1 - x0) / scale;
+            if (ratio < 2.f) {
+                fullLo[i] = (std::min)(fullLo[i], u0);
+                fullHi[i] = (std::max)(fullHi[i], u1);
+            }
+            if (ratio < 4.f) {
+                halfLo[i] = (std::min)(halfLo[i], u0);
+                halfHi[i] = (std::max)(halfHi[i], u1);
+            }
+        }
     }
     return true;
 }

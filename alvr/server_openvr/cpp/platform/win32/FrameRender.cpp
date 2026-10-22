@@ -1,4 +1,6 @@
 #include "FrameRender.h"
+#include "GameFoveation.h"
+#include "alvr_server/FoveatedRenderingShared.h"
 #include "alvr_server/Logger.h"
 #include "alvr_server/Settings.h"
 #include "alvr_server/Utils.h"
@@ -869,6 +871,8 @@ bool FrameRender::RenderFrame(
         );
     }
 
+    DrawFoveationPreview();
+
     // Restore full viewport/scissor rect for the rest
     m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewport);
     m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissor);
@@ -899,4 +903,167 @@ void FrameRender::GetEncodingResolution(uint32_t* width, uint32_t* height) {
         *width = Settings::Instance().m_renderWidth;
         *height = Settings::Instance().m_renderHeight;
     }
+}
+
+// --- Foveated rendering in the game: the zones, darkened for a moment ---
+
+namespace {
+// A triangle covering the viewport.
+const char kPreviewVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position {
+    const float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)";
+// The brightness the zone at this pixel keeps (the left eye's grid in the left half of the
+// texture, the right eye's in the right half), as alpha: the blend multiplies the frame by it.
+const char kPreviewPs[] = R"(
+Texture2D<float> keep : register(t0);
+SamplerState pointClamp : register(s0);
+cbuffer PreviewParams : register(b0) {
+    float4 viewport; // x, y, width, height
+    float eye;
+    float3 pad;
+};
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const float2 uv = saturate((pos.xy - viewport.xy) / viewport.zw);
+    return float4(0, 0, 0, keep.SampleLevel(pointClamp, float2((eye + uv.x) * 0.5, uv.y), 0));
+}
+)";
+struct PreviewParams {
+    float viewport[4];
+    float eye;
+    float pad[3];
+};
+} // namespace
+
+bool FrameRender::CreateFoveationPreview() {
+    using CompileFn = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**
+    );
+    HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto compile = compiler ? reinterpret_cast<CompileFn>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+    if (compile == nullptr) {
+        return false;
+    }
+    ID3D11Device* device = m_pD3DRender->GetDevice();
+    ComPtr<ID3DBlob> vs, ps, errors;
+    bool ok = SUCCEEDED(compile(kPreviewVs, sizeof(kPreviewVs) - 1, "PreviewVS", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, &errors))
+        && SUCCEEDED(compile(kPreviewPs, sizeof(kPreviewPs) - 1, "PreviewPS", nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, &errors))
+        && SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &m_previewVs))
+        && SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &m_previewPs));
+    // The blobs belong to the compiler DLL: released before it is unloaded.
+    vs.Reset();
+    ps.Reset();
+    errors.Reset();
+    FreeLibrary(compiler);
+    if (!ok) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 2 * ALVR_FOVEATION_GRID;
+    td.Height = ALVR_FOVEATION_GRID;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(PreviewParams);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    // The frame times the zone's alpha; the frame's alpha stays.
+    D3D11_BLEND_DESC blend = {};
+    blend.RenderTarget[0].BlendEnable = TRUE;
+    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    blend.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
+    blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &m_previewTexture))
+        && SUCCEEDED(device->CreateShaderResourceView(m_previewTexture.Get(), nullptr, &m_previewView))
+        && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &m_previewParams))
+        && SUCCEEDED(device->CreateBlendState(&blend, &m_previewBlend))
+        && SUCCEEDED(device->CreateSamplerState(&sd, &m_previewSampler));
+}
+
+// Over the eyes just drawn: each zone of the game's foveated rendering darker the coarser it shades,
+// while GameFoveation::Preview says so (2 s after its values changed). The eye's view fills its
+// viewport, as the grid's coordinates do.
+void FrameRender::DrawFoveationPreview() {
+    static uint8_t rates[2][ALVR_FOVEATION_GRID][ALVR_FOVEATION_GRID];
+    if (m_previewFailed || !GameFoveation::Preview(rates)) {
+        return;
+    }
+    if (!m_previewPs && !CreateFoveationPreview()) {
+        m_previewFailed = true;
+        Info("Foveated rendering in the game: the zones' preview is not available\n");
+        return;
+    }
+    // Brightness kept by pixels per shading: 1, 2, 4, 8, 16.
+    static uint8_t keep[ALVR_FOVEATION_GRID][2 * ALVR_FOVEATION_GRID];
+    for (int eye = 0; eye < 2; eye++) {
+        for (int y = 0; y < ALVR_FOVEATION_GRID; y++) {
+            for (int x = 0; x < ALVR_FOVEATION_GRID; x++) {
+                const uint8_t r = rates[eye][y][x];
+                const int pixels = AlvrFoveationRateX(r) * AlvrFoveationRateY(r);
+                keep[y][eye * ALVR_FOVEATION_GRID + x] = pixels <= 1 ? 255 : pixels <= 2 ? 180 : pixels <= 4 ? 115 : pixels <= 8 ? 75 : 45;
+            }
+        }
+    }
+    ID3D11DeviceContext* context = m_pD3DRender->GetContext();
+    context->UpdateSubresource(m_previewTexture.Get(), 0, nullptr, keep, sizeof(keep[0]), 0);
+
+    // The state the passes after this one may rely on.
+    ComPtr<ID3D11BlendState> oldBlend;
+    float oldFactor[4];
+    UINT oldMask;
+    context->OMGetBlendState(&oldBlend, oldFactor, &oldMask);
+    ComPtr<ID3D11InputLayout> oldLayout;
+    context->IAGetInputLayout(&oldLayout);
+    D3D11_PRIMITIVE_TOPOLOGY oldTopology;
+    context->IAGetPrimitiveTopology(&oldTopology);
+    ComPtr<ID3D11VertexShader> oldVs;
+    ComPtr<ID3D11PixelShader> oldPs;
+    context->VSGetShader(&oldVs, nullptr, nullptr);
+    context->PSGetShader(&oldPs, nullptr, nullptr);
+    ComPtr<ID3D11ShaderResourceView> oldView;
+    context->PSGetShaderResources(0, 1, &oldView);
+    ComPtr<ID3D11SamplerState> oldSampler;
+    context->PSGetSamplers(0, 1, &oldSampler);
+    ComPtr<ID3D11Buffer> oldParams;
+    context->PSGetConstantBuffers(0, 1, &oldParams);
+
+    context->OMSetBlendState(m_previewBlend.Get(), nullptr, 0xffffffff);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(m_previewVs.Get(), nullptr, 0);
+    context->PSSetShader(m_previewPs.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 1, m_previewView.GetAddressOf());
+    context->PSSetSamplers(0, 1, m_previewSampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, m_previewParams.GetAddressOf());
+    for (int eye = 0; eye < 2; eye++) {
+        const D3D11_VIEWPORT& vp = eye == 0 ? m_viewportL : m_viewportR;
+        const PreviewParams params = { { vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height }, float(eye), {} };
+        context->UpdateSubresource(m_previewParams.Get(), 0, nullptr, &params, 0, 0);
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, eye == 0 ? &m_scissorL : &m_scissorR);
+        context->Draw(3, 0);
+    }
+
+    context->OMSetBlendState(oldBlend.Get(), oldFactor, oldMask);
+    context->IASetInputLayout(oldLayout.Get());
+    context->IASetPrimitiveTopology(oldTopology);
+    context->VSSetShader(oldVs.Get(), nullptr, 0);
+    context->PSSetShader(oldPs.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 1, oldView.GetAddressOf());
+    context->PSSetSamplers(0, 1, oldSampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, oldParams.GetAddressOf());
 }

@@ -16,6 +16,11 @@ public:
     // (x) and of the height (y), from lo to hi; the right eye's half is mirrored horizontally.
     // False when foveated encoding is off.
     static bool GetCenterSpan(float lo[2], float hi[2]);
+    // For foveated rendering in the game: in the left eye's view (0..1 of the eye as rendered,
+    // x then y; the right eye is mirrored horizontally), the span where the encoder keeps more
+    // than every second source pixel (`fullLo..fullHi`, shade at full rate) and more than every
+    // fourth (`halfLo..halfHi`, shade at 2 at most). False when foveated encoding is off.
+    static bool GetShadingSpans(float fullLo[2], float fullHi[2], float halfLo[2], float halfHi[2]);
     ID3D11Texture2D* GetOutputTexture();
 
 private:

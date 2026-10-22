@@ -111,6 +111,19 @@ private:
 
     std::unique_ptr<d3d_render_utils::RenderPipelineYUV> m_yuvPipeline;
 
+    // The zones of foveated rendering in the game, darkened for a moment after their values changed
+    // (GameFoveation::Preview). Made at the first use.
+    ComPtr<ID3D11VertexShader> m_previewVs;
+    ComPtr<ID3D11PixelShader> m_previewPs;
+    ComPtr<ID3D11Texture2D> m_previewTexture;
+    ComPtr<ID3D11ShaderResourceView> m_previewView;
+    ComPtr<ID3D11Buffer> m_previewParams;
+    ComPtr<ID3D11BlendState> m_previewBlend;
+    ComPtr<ID3D11SamplerState> m_previewSampler;
+    bool m_previewFailed = false;
+    bool CreateFoveationPreview();
+    void DrawFoveationPreview();
+
     static bool SetGpuPriority(ID3D11Device* device) {
         typedef enum _D3DKMT_SCHEDULINGPRIORITYCLASS {
             D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,

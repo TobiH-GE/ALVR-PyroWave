@@ -127,6 +127,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_patternParams;
     bool m_patternCheck = false;
     uint64_t m_statPatternRotationFrames = 0;
+    uint64_t m_statCutFrames = 0;
     int WriteFieldParams(uint64_t olderTimestamp, uint64_t newerTimestamp);
     void DispatchChoicePasses();
     // The first frames are made on the CPU as well and compared (logged once).
@@ -196,6 +197,12 @@ private:
     uint64_t m_statFlatCells = 0;
     uint64_t m_statVectors = 0;
     uint64_t m_statConsistentVectors = 0;
+    // This frame's vectors on cells with structure (not flat), for the cut check in Collect.
+    uint64_t m_cutVectors = 0;
+    uint64_t m_cutConsistent = 0;
+    uint64_t m_cutCells = 0;
+    std::vector<uint8_t> m_cellPassed;
+    std::vector<uint8_t> m_cellChecked;
     uint64_t m_statInconsistentCells = 0;
     uint64_t m_statNeighbourhoodCells = 0;
     uint64_t m_statPatternCells = 0;

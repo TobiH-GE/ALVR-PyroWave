@@ -683,6 +683,17 @@ pub struct FoveatedEncodingConfig {
     pub edge_ratio_y: f32,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct RenderingConfig {
+    #[schema(strings(
+        display_name = "Foveated rendering in the game",
+        help = r#"The main switch: loads a small DLL into SteamVR games (OpenVR and OpenXR, Direct3D 11/12 and Vulkan, 32 and 64 bit, NVIDIA GPUs), which shades the image coarser towards the edges (variable rate shading). Saves GPU time in the game. Off: no game gets it.
+Below it: whether games without a profile of their own get it, and the game profiles (a game has one only once you save one for it). Games with Easy Anti-Cheat or BattlEye, and games whose profile turns it off, are left alone entirely. Changes apply to a running game at once. What it does per game is logged in %TEMP%\alvr_foveation.log."#
+    ))]
+    #[schema(flag = "real-time")]
+    pub foveated_rendering: bool,
+}
+
 #[repr(C)]
 #[derive(SettingsSchema, Clone, Copy, Serialize, Deserialize, Pod, Zeroable)]
 pub struct ColorCorrectionConfig {
@@ -1760,6 +1771,7 @@ It does not update in real time.")
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub video: VideoConfig,
+    pub rendering: RenderingConfig,
     pub audio: AudioConfig,
     pub headset: HeadsetConfig,
     pub connection: ConnectionConfig,
@@ -2081,6 +2093,9 @@ pub fn session_settings_default() -> SettingsDefault {
                     sharpening: 0.5,
                 },
             },
+        },
+        rendering: RenderingConfigDefault {
+            foveated_rendering: false,
         },
         audio: AudioConfigDefault {
             game_audio: SwitchDefault {

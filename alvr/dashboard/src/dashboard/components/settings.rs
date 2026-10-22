@@ -36,6 +36,8 @@ pub struct SettingsTab {
     top_level_entries: Vec<TopLevelEntry>,
     session_settings_json: Option<json::Value>,
     last_update_instant: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_profiles: super::GameProfilesEditor,
 }
 
 impl SettingsTab {
@@ -83,6 +85,8 @@ impl SettingsTab {
             top_level_entries,
             session_settings_json: None,
             last_update_instant: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            game_profiles: super::GameProfilesEditor::new(&crate::get_filesystem_layout().session()),
         }
     }
 
@@ -214,7 +218,15 @@ impl SettingsTab {
 
                                 ui.end_row();
                             }
-                        })
+                        });
+                    // Rendering: the game profiles under the switch.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.selected_top_tab_id == "rendering" {
+                        let master = self.session_settings_json.as_ref().is_some_and(|s| {
+                            s["rendering"]["foveated_rendering"].as_bool() == Some(true)
+                        });
+                        self.game_profiles.ui(ui, master);
+                    }
                 });
         }
 

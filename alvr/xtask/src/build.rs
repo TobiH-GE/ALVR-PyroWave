@@ -201,6 +201,18 @@ pub fn build_streamer(
             }
         }
 
+        // Foveated rendering in the game (server_openvr/foveation): a DLL of its own, loaded
+        // into the games, built with the Visual Studio C++ tools. Optional: without it the
+        // setting only logs that the DLL is missing.
+        let foveation_build = afs::crate_dir("server_openvr").join("foveation/build.bat");
+        let driver_lib_dir = build_layout.openvr_driver_lib_dir();
+        if cmd!(sh, "cmd /c {foveation_build} {driver_lib_dir}")
+            .run()
+            .is_err()
+        {
+            println!("Warning: alvr_foveation.dll was not built (foveated rendering in the game)");
+        }
+
         // Bring along the c++ runtime
         command::copy_recursive(
             &sh,

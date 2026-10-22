@@ -12,6 +12,7 @@
 
 #ifdef _WIN32
 #include "platform/win32/CEncoder.h"
+#include "platform/win32/GameFoveation.h"
 #ifdef ALVR_PYROWAVE
 #include "platform/win32/PyroWaveMotion.h"
 #endif
@@ -308,10 +309,11 @@ void Hmd::SetViewsConfig(FfiViewsConfig config) {
     if (m_encoder) {
         m_encoder->SetViewsConfig(left_proj, left_transform, right_proj, right_transform);
     }
-#ifdef ALVR_PYROWAVE
     // The views' tangents as the headset uses them (left, right, up, down, all positive).
     const float leftTangents[4] = { -tanf(config.fov[0].left), tanf(config.fov[0].right), tanf(config.fov[0].up), -tanf(config.fov[0].down) };
     const float rightTangents[4] = { -tanf(config.fov[1].left), tanf(config.fov[1].right), tanf(config.fov[1].up), -tanf(config.fov[1].down) };
+    GameFoveation::SetViewTangents(leftTangents, rightTangents);
+#ifdef ALVR_PYROWAVE
     PyroWaveMotion::SetViewTangents(leftTangents, rightTangents);
 #endif
 #endif

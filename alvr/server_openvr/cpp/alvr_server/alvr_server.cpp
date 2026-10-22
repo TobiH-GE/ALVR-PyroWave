@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "platform/win32/CEncoder.h"
+#include "platform/win32/GameFoveation.h"
 #include <windows.h>
 #elif __APPLE__
 #include "platform/macos/CEncoder.h"
@@ -109,6 +110,9 @@ public:
     }
     virtual void Cleanup() override {
         Debug("DriverProvider::Cleanup");
+#ifdef _WIN32
+        GameFoveation::Shutdown();
+#endif
 
         this->left_hand_tracker.reset();
         this->right_hand_tracker.reset();
@@ -144,6 +148,11 @@ public:
 
                 HapticsSend(id, haptics.fDurationSeconds, haptics.fFrequency, haptics.fAmplitude);
             }
+#ifdef _WIN32
+            else if (event.eventType == vr::VREvent_SceneApplicationChanged) {
+                GameFoveation::OnSceneApplication(event.data.process.pid);
+            }
+#endif
 #ifdef __linux__
             else if (event.eventType == vr::VREvent_ChaperoneUniverseHasChanged
                      || event.eventType == vr::VREvent_ChaperoneRoomSetupFinished
@@ -162,6 +171,9 @@ public:
             }
 #endif
         }
+#ifdef _WIN32
+        GameFoveation::Poll();
+#endif
         if (vr::VRServerDriverHost()->IsExiting() && !shutdown_called) {
             Debug("DriverProvider: Received shutdown event");
 
@@ -241,6 +253,10 @@ void CppInit(bool earlyHmdInitialization) {
     Settings::Instance().Load();
 
     load_debug_privilege();
+
+#ifdef _WIN32
+    GameFoveation::Init();
+#endif
 }
 
 void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {
@@ -255,6 +271,9 @@ void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {
 
 bool InitializeStreaming() {
     Settings::Instance().Load();
+#ifdef _WIN32
+    GameFoveation::Update();
+#endif
 
     if (!g_driver_provider.devices_initialized) {
         if (!g_driver_provider.early_hmd_initialization) {

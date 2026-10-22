@@ -1,0 +1,138 @@
+#pragma once
+
+// What the parts of alvr_foveation.dll share: the log, the eyes as the game submits them, the
+// driver's parameters, and which shading rate pattern a render target needs. The graphics APIs
+// (alvr_foveation.cpp for D3D11, foveation_vulkan.cpp for Vulkan) turn the pattern into their
+// own shading rate images.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <set>
+#include <vector>
+
+#include "openvr.h"
+
+#include "../cpp/alvr_server/FoveatedRenderingShared.h"
+
+struct ID3D12Device;
+struct ID3D12Resource;
+struct ID3D12CommandQueue;
+
+namespace fov {
+
+// %TEMP%\alvr_foveation.log, shared by every game the DLL runs in.
+void Log(const char* format, ...);
+
+enum class Layout { None, Separate, Combined, Array };
+
+struct EyeSubmit {
+    // ID3D11Texture2D* or VkImage.
+    void* texture = nullptr;
+    UINT width = 0, height = 0, arraySize = 0;
+    vr::VRTextureBounds_t bounds { 0, 0, 1, 1 };
+    bool valid = false;
+};
+
+// Everything below under g_mutex.
+extern std::mutex g_mutex;
+extern EyeSubmit g_eyes[2];
+extern Layout g_layout;
+// The driver's parameters as last read (on the right eye's Submit).
+extern AlvrFoveationShared g_params;
+// Every image of each eye's swapchain (OpenXR): a game renders into the one it acquired, while the
+// last submitted one is another.
+extern std::set<void*> g_eyeImages[2];
+
+// Set when the DLL came in as an OpenXR API layer (foveation_openxr.cpp): the eyes come from
+// xrEndFrame, and the OpenVR Submit (which SteamVR's OpenXR runtime calls itself) is left alone.
+extern std::atomic<bool> g_openXr;
+
+// The eyes as a frame hands them over (OpenVR's Submit, or xrEndFrame made into one).
+void SubmitEye(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, vr::EVRSubmitFlags flags);
+
+bool InitMinHook();
+// Whether the ALVR driver runs (its shared block opened, once): without it the DLL does nothing.
+bool DriverPresent();
+// Whether the game has an anti-cheat (its files near the executable): then the DLL does nothing.
+bool AntiCheatProcess();
+// Whether the game's profile turns foveated rendering off: then the DLL does nothing either.
+bool ExcludedProcess();
+// What a pattern depends on besides its target and the driver's parameters: the eyes' layout,
+// sizes and bounds. Games with dynamic resolution switch between a few bounds all the time, so
+// patterns are kept per key rather than rebuilt.
+uint64_t EyesKey();
+
+// Which pattern a render target needs (`texture` as in EyeSubmit, its size and array layers):
+// 0, 1 a target of the left or right eye alone; 2 one target holding both eyes (the submitted
+// combined texture, or twice the width of the separate ones); 3 an array target, slice = eye;
+// -1 none (not an eye target, or foveation off). PatternData also knows 4: as 2, the left eye's
+// place as fine as either eye needs it, for passes drawing either eye there (Unreal's
+// post-processing renders each eye into the left half of a target of both); and 5: a target of
+// one eye's size, as fine as either eye needs it (one pattern for all targets of a size). With `count`, the per-eye targets of a frame are
+// counted to tell the eyes apart by their order; without, such a target gets -1.
+int TargetKind(void* texture, UINT width, UINT height, UINT arraySize, bool count = true);
+
+// The pattern a target needs by its size alone (one pattern shared by every target of a size):
+// 2 both eyes, 5 one eye's size (either eye), -1 none.
+int SizeKind(UINT width, UINT height);
+
+// The rate index (AlvrFoveationRate) of each tile of a target of `kind` and size, tiles of
+// tileWidth x tileHeight pixels: slices x tilesY x tilesX bytes.
+std::vector<uint8_t> PatternData(int kind, UINT width, UINT height, UINT tileWidth, UINT tileHeight, UINT& tilesX, UINT& tilesY,
+                                 UINT& slices);
+
+// Share of tiles at full rate in a pattern, in percent, for the log.
+double FullRatePercent(const std::vector<uint8_t>& data);
+
+// --- The 4x4 check (foveation_probe.cpp): games drawing nothing where the shading is 4x4 ---
+
+// The coarsest shading per axis the patterns may use now: 4, or 2 while the check tries 2x2 and
+// for the rest of the run in a game that failed it. Under g_mutex, as all below.
+int CoarsestRate();
+// At a frame's end (the right eye's Submit): the check goes on. `patternsUsed`: whether the frame
+// rendered with a pattern at all (the check starts only once it does).
+void ProbeFrameEnd(bool patternsUsed);
+// Whether the check wants this frame's left eye sampled.
+bool ProbeWanted();
+// A 4x4 pixel block of the left eye's texture to sample: where the pattern has 4x4, or full rate.
+struct ProbePoint {
+    uint32_t x = 0, y = 0;
+    bool coarse = false, fine = false;
+};
+// The blocks to sample in a left eye texture of this size.
+void ProbePoints(uint32_t width, uint32_t height, std::vector<ProbePoint>& points);
+// Their brightness (0..1, the mean of each block), in the same order.
+void ProbeSampled(const std::vector<ProbePoint>& points, const std::vector<float>& luma);
+// The texture cannot be sampled (its format): no check.
+void ProbeUnavailable(const char* why);
+
+// --- D3D12 (foveation_d3d12.cpp) ---
+
+// Hooks D3D12CreateDevice, so the game's render target views are known from the start. False
+// while the game has no D3D12 loaded.
+bool D3d12InstallHooks();
+// A device of the game (an OpenXR session's): the hooks, if they are not in place yet.
+void D3d12InitDevice(ID3D12Device* device);
+// From a frame's eye (OpenVR's Submit or xrEndFrame): its device, and at the frame's end the
+// patterns it asked for, uploaded on the queue the game hands over. Called under g_mutex.
+void D3d12OnSubmit(ID3D12Resource* eyeTexture, ID3D12CommandQueue* queue, bool frameEnd);
+
+// --- Vulkan (foveation_vulkan.cpp) ---
+
+// Hooks vkCreateDevice, so the game's device gets NVIDIA's shading rate image: as early as possible,
+// before the game creates its device. False when the game has no Vulkan loaded.
+bool VulkanInstallHooks();
+// From a Submit of a Vulkan eye texture: the device and queue for building the patterns the frame
+// asked for. Called under g_mutex.
+void VulkanOnSubmit(const vr::VRVulkanTextureData_t& data, bool frameEnd);
+
+} // namespace fov

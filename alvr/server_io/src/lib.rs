@@ -24,8 +24,22 @@ use std::{
 
 fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
     fs::write(path, json::to_string_pretty(session)?)?;
+    save_rendering(session, path);
 
     Ok(())
+}
+
+// The Rendering tab's switch for the driver, which reads it while games run (GameFoveation.cpp),
+// in a plain form: rendering.json next to session.json. The per-game values are the dashboard's
+// profile files (foveation_profiles).
+fn save_rendering(session: &SessionConfig, session_path: &Path) {
+    let rendering = session.to_settings().rendering;
+    let value = json::json!({
+        "foveated_rendering": { "enabled": rendering.foveated_rendering },
+    });
+    if let Ok(text) = json::to_string_pretty(&value) {
+        fs::write(session_path.with_file_name("rendering.json"), text).ok();
+    }
 }
 
 // SessionConfig wrapper that saves session.json on destruction.
@@ -75,7 +89,9 @@ impl ServerSessionManager {
         let session_config = if let Some(session_path) = &session_path {
             let config_dir = session_path.parent().unwrap();
             fs::create_dir_all(config_dir).ok();
-            Self::load_session(session_path, config_dir)
+            let session = Self::load_session(session_path, config_dir);
+            save_rendering(&session, session_path);
+            session
         } else {
             SessionConfig::default()
         };
