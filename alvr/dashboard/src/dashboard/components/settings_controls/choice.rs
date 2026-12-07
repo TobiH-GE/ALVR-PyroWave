@@ -121,6 +121,10 @@ impl Control {
 
         let mut request = None;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // A setting the chosen codec does not use (see section.rs).
+            if super::drawing_unused() {
+                ui.disable();
+            }
             if matches!(&self.gui, ChoiceControlType::ButtonGroup) {
                 if alvr_gui_common::button_group_clicked(ui, &self.variant_labels, variant_mut) {
                     request = get_request(&self.nesting_info, variant_mut);

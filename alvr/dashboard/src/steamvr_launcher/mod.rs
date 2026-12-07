@@ -35,6 +35,27 @@ pub fn is_steamvr_running() -> bool {
         != 0
 }
 
+// For the side panel, every frame: whether SteamVR and the ALVR-Host run, looked up at most once a
+// second (a process list takes a few milliseconds).
+pub struct RuntimeStates {
+    pub steamvr: bool,
+    pub alvr_host: bool,
+}
+
+pub fn runtime_states() -> RuntimeStates {
+    static CACHE: Lazy<Mutex<Option<(Instant, bool, bool)>>> = Lazy::new(|| Mutex::new(None));
+    let mut cache = CACHE.lock();
+    if cache.is_none_or(|(at, _, _)| at.elapsed() > Duration::from_secs(1)) {
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        let steamvr = system.processes_by_name(OsStr::new(&afs::exec_fname("vrserver"))).count() != 0;
+        let alvr_host = system.processes_by_name(OsStr::new(&afs::exec_fname("alvr_host"))).count() != 0;
+        *cache = Some((Instant::now(), steamvr, alvr_host));
+    }
+    let (_, steamvr, alvr_host) = cache.unwrap();
+    RuntimeStates { steamvr, alvr_host }
+}
+
 pub fn maybe_kill_steamvr() {
     let mut system = System::new_all();
 
@@ -113,7 +134,9 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn launch_steamvr(&self) {
+    // What SteamVR and the ALVR-Host both need: no ADB server left over, this ALVR's driver the only
+    // one registered (the driver finds its files by its registration, also in the host).
+    fn prepare_driver(&self) {
         // The ADB server might be left running because of a unclean termination of SteamVR
         // Note that this will also kill a system wide ADB server not started by ALVR
         let wired_enabled = data_sources::get_read_only_local_session()
@@ -125,9 +148,6 @@ impl Launcher {
                 adb::kill_server(&path).ok();
             }
         }
-
-        #[cfg(target_os = "linux")]
-        linux_steamvr::linux_hardware_checks();
 
         let alvr_driver_dir = crate::get_filesystem_layout().openvr_driver_root_dir;
 
@@ -142,6 +162,52 @@ impl Launcher {
         alvr_server_io::driver_registration(&other_alvr_dirs, false).ok();
 
         alvr_server_io::driver_registration(&[alvr_driver_dir], true).ok();
+    }
+
+    // ALVR-Host (bin/win64/alvr_host.exe): the driver without SteamVR, in a console window of its
+    // own that shows its log. Not while SteamVR runs: both would load the driver (one port).
+    pub fn launch_alvr_host(&self) {
+        if is_steamvr_running() {
+            warn!("SteamVR is running: close it before launching the ALVR-Host");
+            return;
+        }
+        if runtime_states().alvr_host {
+            return;
+        }
+        self.prepare_driver();
+        let layout = crate::get_filesystem_layout();
+        fs::remove_file(layout.openvr_driver_root_dir.join("alvr_host.stop")).ok();
+        let exe = layout.openvr_driver_lib_dir().join(afs::exec_fname("alvr_host"));
+        let mut command = std::process::Command::new(&exe);
+        command.current_dir(layout.openvr_driver_lib_dir());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            command.creation_flags(CREATE_NEW_CONSOLE);
+        }
+        if let Err(err) = command.spawn() {
+            warn!("Cannot launch the ALVR-Host ({}): {err}", exe.display());
+        }
+    }
+
+    // Asks the ALVR-Host to stop (it looks for the file twice a second and shuts the driver down).
+    pub fn stop_alvr_host(&self) {
+        let root = crate::get_filesystem_layout().openvr_driver_root_dir;
+        if let Err(err) = fs::write(root.join("alvr_host.stop"), b"stop") {
+            warn!("Cannot ask the ALVR-Host to stop: {err}");
+        }
+    }
+
+    pub fn launch_steamvr(&self) {
+        if runtime_states().alvr_host {
+            warn!("The ALVR-Host is running: stop it before launching SteamVR");
+            return;
+        }
+        self.prepare_driver();
+
+        #[cfg(target_os = "linux")]
+        linux_steamvr::linux_hardware_checks();
 
         if let Err(err) = unblock_alvr_driver() {
             warn!("Failed to unblock ALVR driver: {:?}", err);

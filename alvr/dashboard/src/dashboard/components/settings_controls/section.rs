@@ -74,6 +74,18 @@ impl Control {
         session_fragment: &mut json::Value,
         allow_inline: bool,
     ) -> Option<PathValuePair> {
+        self.ui_with(ui, session_fragment, allow_inline, &mut |_, _| false)
+    }
+
+    // As ui, and after each entry but the last `after(ui, entry id)` may add rows of its own
+    // (each ended with end_row; it returns whether it added any).
+    pub fn ui_with(
+        &mut self,
+        ui: &mut Ui,
+        session_fragment: &mut json::Value,
+        allow_inline: bool,
+        after: &mut dyn FnMut(&mut Ui, &str) -> bool,
+    ) -> Option<PathValuePair> {
         let entries_count = self.entries.len();
 
         let mut request = None;
@@ -107,9 +119,21 @@ impl Control {
                     continue;
                 }
 
+                // Settings the chosen codec does not use: greyed out and not editable.
+                let mut path = self.nesting_info.path.clone();
+                path.push(entry.id.id.clone().into());
+                let unused = super::unused_with_codec(&path).or_else(|| super::switched_off(&path));
+
                 ui.horizontal(|ui| {
                     ui.add_space(INDENTATION_STEP * self.nesting_info.indentation_level as f32);
+                    if unused.is_some() {
+                        ui.disable();
+                    }
                     let label_res = ui.label(&entry.id.display);
+                    let label_res = match unused {
+                        Some(reason) => label_res.on_disabled_hover_text(reason),
+                        None => label_res,
+                    };
                     if cfg!(debug_assertions) {
                         label_res.on_hover_text(&*entry.id);
                     }
@@ -153,13 +177,24 @@ impl Control {
                     ui.label(" ");
                 }
 
-                request = entry
-                    .control
-                    .ui(ui, &mut session_fragment[&entry.id.id], true)
-                    .or(request);
+                let fragment = &mut session_fragment[&entry.id.id];
+                let control = &mut entry.control;
+                let response = match control {
+                    // One grid cell: drawn in a disabled child Ui of its own.
+                    SettingControl::Boolean(_) | SettingControl::Text(_) | SettingControl::Numeric(_) => {
+                        ui.add_enabled_ui(unused.is_none(), |ui| control.ui(ui, fragment, true))
+                            .inner
+                    }
+                    // Spanning grid rows: the head disables itself (drawing_unused), the content
+                    // entries by their own paths.
+                    _ => super::with_drawing_unused(unused.is_some(), || control.ui(ui, fragment, true)),
+                };
+                request = response.or(request);
 
                 if i != entries_count - 1 {
                     ui.end_row();
+                    // Between entries only: the last one's row stays open for the caller.
+                    after(ui, &entry.id.id);
                 }
             }
         }

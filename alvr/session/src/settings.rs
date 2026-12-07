@@ -49,6 +49,17 @@ pub enum OpticalFlowPerfLevel {
     Fast = 20,
 }
 
+// How many frames the headset shows per frame the game renders (Video -> Frame interpolation).
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum FrameGeneration {
+    #[schema(strings(display_name = "Off"))]
+    Off,
+    #[schema(strings(display_name = "2x"))]
+    X2,
+    #[schema(strings(display_name = "3x"))]
+    X3,
+}
+
 #[repr(u32)]
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 pub enum OpticalFlowGrid {
@@ -333,6 +344,21 @@ pub struct PyroWaveConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub high_priority_queue: bool,
+}
+
+// The motion vectors for the headset's frame interpolation (Video → Frame interpolation), made by
+// PyroWave's motion code (PyroWaveMotion.cpp, NVIDIA Optical Flow) for PyroWave and, through
+// FrameMotion.cpp, for NVENC's H.264, HEVC and AV1. They were PyroWave settings until 2026-11-10;
+// SessionConfig::merge_from_json carries values over from there.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct FrameInterpolationConfig {
+    #[schema(strings(
+        display_name = "Frame generation",
+        help = "How many frames the headset shows per frame the game renders. Off: SteamVR and the game render at Preferred FPS. 2x: at half of it (45 fps for 90 Hz), and the headset generates one frame between each two real ones. 3x: at a third (30 fps for 90 Hz), with two generated frames between each two; the game renders a third fewer frames than with 2x. Needs Send motion vectors below and Frame Interpolation in the headset (PyroWave client; a client that does not offer the rate gets the nearest one it has, and the log says so). What 3x costs against 2x: the motion between two frames is 1.5 times as large, so the vectors are less accurate (offline with twice the motion, a harder case: error along the vectors 5.5 -> 7.8 in 1/255, reliable cells 83 % -> 79 %), areas that come out from behind something are larger, two of three frames shown are generated, and interpolating waits 22 ms for the next frame instead of 11 ms (head rotation is not delayed)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub frame_generation: FrameGeneration,
 
     #[schema(strings(
         display_name = "Send motion vectors",
@@ -347,6 +373,27 @@ pub struct PyroWaveConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub motion_choice: bool,
+
+    #[schema(strings(
+        display_name = "Motion choice: compare edges (HUD and text)",
+        help = "With Send motion choice: finds HUD elements and text fixed to the view more reliably. The choice then looks at the frames at half resolution instead of the optical flow's (a quarter with \"quarter resolution\"), compares the edges in each 8x8 pixels besides their brightness (brightness alone fails where the scene behind a HUD moves), and takes into account what the blocks around and the block itself one frame earlier chose. On 29 Subnautica frame pairs with HUD text it found 73 % of the HUD blocks instead of 48 %, and the error of the chosen motion fell from 6.76 to 6.16 (in 1/255). Costs about 0.1 ms of GPU time per frame at 6016x2144 on an RTX 5090. Off: the choice as before, on brightness only."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_choice_edges: bool,
+
+    #[schema(strings(
+        display_name = "Motion choice: text with an unsure vector stays rigid",
+        help = "With Motion choice: compare edges. A block with edges (text, thin lines) whose motion vector is unsure, because its cell has no reliable vector or because it is more than 1.5 pixels off the motion of the surface around it, takes head rotation only or no motion as soon as the two frames match better along that than along the vector, without the clear lead the choice otherwise asks for. Text that follows a wrong vector shows torn letters; a rigid choice at worst lags by a frame. Offline on 29 Subnautica frame pairs with today's vectors (Fast, quarter resolution): error of the chosen motion 6.16 -> 5.86, on blocks with fine edges 7.56 -> 7.11 (in 1/255); \"none\" where it is clearly wrong 0.17 % -> 0.26 % of those blocks. Costs about 0.08 ms of GPU time per frame on an RTX 5090. Off: the choice as with compare edges alone."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_choice_rigid_text: bool,
+
+    #[schema(strings(
+        display_name = "Motion choice: one per generated frame (3x)",
+        help = "With Frame generation 3x and Motion choice: compare edges. The headset shows two generated frames between each two real ones, a third and two thirds of the way; the motion choice is otherwise made once, for the middle, and both use it. With this on the streamer makes and sends one choice for each (about 70 KB more per frame; at 30 frames per second that is still less per second than one choice at 45), and a headset that knows them takes the one for the frame it shows. Offline with twice the motion between frames: error of the chosen motion at the first generated frame 9.10 -> 8.17 (in 1/255), HUD blocks found 61 % -> 69 %. Costs about 0.03 ms of GPU time per frame. Off, or without Frame generation 3x: one choice for the middle, as before."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_choice_per_generated_frame: bool,
 
     #[schema(strings(
         display_name = "Motion vectors: optical flow level",
@@ -389,6 +436,42 @@ pub struct PyroWaveConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub motion_vectors_pattern_check: bool,
+
+    #[schema(strings(
+        display_name = "Motion vectors: cut below",
+        help = "A frame where fewer than this share of the vectors (on cells with structure) pass the forward-backward check is taken as a cut (a snap turn, a teleport, a menu): all its vectors are dropped and the generated frames follow head rotation only. 30 % is the value from before this setting. With Frame generation 3x half of the value counts (15 % for 30 %): the motion between two frames is larger there, and in a 30 fps session eight of 19 cuts lay between 18 and 30 %, apart from the eleven at 0-13 %, and are presumably fast motion rather than cuts (not checked against a recording); a cut that is none makes everything stand still for two frames shown. 0 %: never a cut."
+    ))]
+    #[schema(gui(slider(min = 0, max = 50)), suffix = " %")]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_cut_threshold: u32,
+
+    #[schema(strings(
+        display_name = "Motion vectors: cells follow their surroundings' surface",
+        help = "With Send motion choice. After the other checks: for every cell, the motion of the surface around it is estimated from the reliable cells up to 2 away that agree with each other (a plane through their vectors, head rotation taken out). A cell whose own vector is more than 1.5 pixels off takes the surface's motion where the two frames match better along it. Meant for text on boards, menus at the hand and signs: optical flow finds every cell on its own, and one that locks onto the wrong letter tears the text, while the surface moves as one. An object that really moves on its own matches its own vector better and keeps it. Offline on 29 Subnautica frame pairs (Fast, quarter resolution) 2-3 % of the cells changed; the error of the chosen motion went down by about 1 % (5.86 -> 5.81 in 1/255, with the two motion choice settings above on). Costs about 0.05 ms of GPU time per frame on an RTX 5090 on top of the setting above. Off: the vectors as before."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_follow_surroundings: bool,
+
+    #[schema(strings(
+        display_name = "Motion vectors: from the game when available (parked)",
+        help = "PARKED (2026-11-17): without effect in this build. Sends the game's own motion vectors instead of the optical flow's, for games that hand them to NVIDIA DLSS through Streamline (No Man's Sky with DLSS on, Vulkan). alvr_foveation.dll takes them in the game, averages them over 16x16 pixels on the game's GPU and passes them to the streamer, which maps them into the stream frame. Each frame they are compared with the optical flow first (which still runs): only when they agree with it on most cells (they belong to this frame) do they replace it, otherwise the frame goes out with the optical flow's vectors as before. Offline on four No Man's Sky scenes the game's vectors mapped the frame before onto the next 17-26 % better than the optical flow on foot, and as well in the cockpit. For now the DLL only hands them over while the file alvr_guides_probe is in the temp directory (which pauses foveated rendering and upscaling in the game). Off: the optical flow's vectors, as before."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_from_game: bool,
+
+    #[schema(strings(
+        display_name = "Motion vectors: take head rotation out first",
+        help = "With Send motion choice. The optical flow compares each frame with the one before moved by the head rotation between the two (from the poses), so it only has to find what the rotation does not explain; the rotation is added to the vectors again. Offline on 29 Subnautica frame pairs (Fast, quarter resolution) this did NOT help: the error along the vectors rose from 5.62 to 5.84 (in 1/255) overall and fell only in fast turns, by 1 % (11.50 -> 11.41). The check of repetitive patterns already tries head rotation alone for every cell. Off by default; here to try in other games. Costs under 0.1 ms of GPU time per frame."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_compensate_rotation: bool,
+
+    #[schema(strings(
+        display_name = "Motion vectors: head rotation as hint",
+        help = "With Send motion choice. Gives the head rotation between the two frames to NVIDIA Optical Flow as external hints (a vector per 4 texels of its input), to search around. Offline on 29 Subnautica frame pairs (Fast, quarter resolution) this made the vectors WORSE in every kind of scene: error along the vectors 5.62 -> 6.19 (in 1/255), and fewer reliable cells while walking (90 % -> 79 %); with external hints the optical flow seems to rely less on its own vectors of the frame before. Off by default; here to try in other games. No measurable GPU cost."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_rotation_hints: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -686,12 +769,44 @@ pub struct FoveatedEncodingConfig {
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 pub struct RenderingConfig {
     #[schema(strings(
-        display_name = "Foveated rendering in the game",
-        help = r#"The main switch: loads a small DLL into SteamVR games (OpenVR and OpenXR, Direct3D 11/12 and Vulkan, 32 and 64 bit, NVIDIA GPUs), which shades the image coarser towards the edges (variable rate shading). Saves GPU time in the game. Off: no game gets it.
-Below it: whether games without a profile of their own get it, and the game profiles (a game has one only once you save one for it). Games with Easy Anti-Cheat or BattlEye, and games whose profile turns it off, are left alone entirely. Changes apply to a running game at once. What it does per game is logged in %TEMP%\alvr_foveation.log."#
+        display_name = "Foveated rendering (global)",
+        help = r#"Shades the game's image coarser towards the edges, where the lenses blur anyway (variable rate shading, NVIDIA GPUs). A small DLL that ALVR loads into SteamVR games does it (OpenVR and OpenXR, Direct3D 11/12 and Vulkan, 32 and 64 bit). Saves GPU time in the game; the center keeps its full resolution.
+For every game without a Foveated rendering override in its profile (Profiles tab), with the defaults below; a game's override has its own on/off. Games with Easy Anti-Cheat or BattlEye are left alone entirely. Changes apply to a running game at once. What it does per game is logged in %TEMP%\alvr_foveation.log."#
     ))]
     #[schema(flag = "real-time")]
     pub foveated_rendering: bool,
+
+    #[schema(strings(
+        display_name = "Upscaling (global)",
+        help = r#"The game renders at a lower resolution and the streamer scales its eyes back up when it composes the frame, sharpening as it goes (FSR, NIS or CAS, after vrperfkit), with sharper textures (MIP bias). The same DLL lowers the game's render size. Saves the game a lot of GPU time.
+For every game without an Upscaling override in its profile (Profiles tab), with the defaults below; a game's override has its own on/off and values. The render scale takes effect when the game starts."#
+    ))]
+    #[schema(flag = "real-time")]
+    pub upscaling: bool,
+
+    #[schema(strings(
+        display_name = "Lens mask",
+        help = r#"Tells SteamVR which parts of each eye's image cannot be seen through the headset's lenses (its hidden area mesh): everything outside a circle around the eye's view axis. Games that use it (Unity, Unreal and Valve's games do) do not render those pixels at all. Saves GPU time in every game, without the DLL. Change the radius while a game runs: the hidden part shows magenta in the stream for 2 s, set it so that you just cannot see it. Games read it when they start. For every game without a Lens mask override in its profile (Profiles tab)."#
+    ))]
+    #[schema(flag = "real-time")]
+    pub hidden_area: Switch<HiddenAreaConfig>,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+pub struct HiddenAreaConfig {
+    #[schema(strings(
+        help = r#"The circle around each eye's view axis that stays visible, in the measure of the foveated rendering radii: 1 is half the eye's width. The image's corners are at about 1.4 to 1.7."#
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.01)))]
+    #[schema(flag = "real-time")]
+    pub radius: f32,
+
+    #[schema(strings(
+        display_name = "Also through the DLL",
+        help = r#"For games that ignore SteamVR's mask: the foveated rendering DLL leaves the same edges out (NVIDIA, Direct3D 11 and Vulkan; elsewhere they get the coarsest shading). Needs foveated rendering on for the game."#
+    ))]
+    #[schema(flag = "real-time")]
+    pub via_dll: bool,
 }
 
 #[repr(C)]
@@ -956,6 +1071,13 @@ If you want to reduce the amount of pixelation on the edges, increase the center
     #[schema(flag = "steamvr-restart")]
     pub encoder_config: EncoderConfig,
 
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Frame interpolation (motion vectors)",
+        help = r#"Motion vectors for the headset's frame interpolation (a 45 fps stream shown at 90 Hz with in-between frames), made on this PC by NVIDIA Optical Flow. Uses the motion code of PyroWave in the background, also for H.264, HEVC and AV1 when NVENC encodes them (not with AMF or software encoding). The interpolation itself is switched on in the headset app."#
+    ))]
+    pub frame_interpolation: FrameInterpolationConfig,
+
     #[schema(strings(
         help = "Attempts to use a software decoder on the device. Slow, but may work around broken codecs."
     ))]
@@ -977,9 +1099,9 @@ If you want to reduce the amount of pixelation on the edges, increase the center
 
     #[schema(strings(
         display_name = "Preferred FPS",
-        help = "45 Hz: SteamVR and the game render 45 frames per second; a headset that supports it shows them at 90 Hz and fills the frames in between (PyroWave client: Frame Interpolation)."
+        help = "The rate the headset shows. Without frame generation SteamVR and the game render at this rate; with Frame interpolation -> \"Frame generation\" at half (2x) or a third (3x) of it, and the headset generates the frames in between."
     ))]
-    #[schema(gui(slider(min = 45.0, max = 120.0)), suffix = "Hz")]
+    #[schema(gui(slider(min = 60.0, max = 120.0)), suffix = "Hz")]
     #[schema(flag = "steamvr-restart")]
     pub preferred_fps: f32,
 
@@ -2010,19 +2132,33 @@ pub fn session_settings_default() -> SettingsDefault {
                     chroma_444: false,
                     intermediate_16bit: true,
                     high_priority_queue: true,
-                    motion_vectors: false,
-                    motion_choice: true,
-                    motion_vectors_level: OpticalFlowPerfLevelDefault {
-                        variant: OpticalFlowPerfLevelDefaultVariant::Slow,
-                    },
-                    motion_vectors_both_directions: true,
-                    motion_vectors_quarter_resolution: false,
-                    motion_vectors_grid: OpticalFlowGridDefault {
-                        variant: OpticalFlowGridDefaultVariant::Texels4,
-                    },
-                    motion_vectors_neighbourhood_check: true,
-                    motion_vectors_pattern_check: true,
                 },
+            },
+            frame_interpolation: FrameInterpolationConfigDefault {
+                gui_collapsed: true,
+                frame_generation: FrameGenerationDefault {
+                    variant: FrameGenerationDefaultVariant::Off,
+                },
+                motion_vectors: false,
+                motion_choice: true,
+                motion_choice_edges: true,
+                motion_choice_rigid_text: true,
+                motion_choice_per_generated_frame: true,
+                motion_vectors_level: OpticalFlowPerfLevelDefault {
+                    variant: OpticalFlowPerfLevelDefaultVariant::Slow,
+                },
+                motion_vectors_both_directions: true,
+                motion_vectors_quarter_resolution: false,
+                motion_vectors_grid: OpticalFlowGridDefault {
+                    variant: OpticalFlowGridDefaultVariant::Texels4,
+                },
+                motion_vectors_neighbourhood_check: true,
+                motion_vectors_pattern_check: true,
+                motion_vectors_cut_threshold: 30,
+                motion_vectors_follow_surroundings: true,
+                motion_vectors_from_game: false,
+                motion_vectors_compensate_rotation: false,
+                motion_vectors_rotation_hints: false,
             },
             mediacodec_extra_options: {
                 fn int32_default(int32: i32) -> MediacodecPropertyDefault {
@@ -2096,6 +2232,14 @@ pub fn session_settings_default() -> SettingsDefault {
         },
         rendering: RenderingConfigDefault {
             foveated_rendering: false,
+            upscaling: true,
+            hidden_area: SwitchDefault {
+                enabled: false,
+                content: HiddenAreaConfigDefault {
+                    radius: 1.3,
+                    via_dll: true,
+                },
+            },
         },
         audio: AudioConfigDefault {
             game_audio: SwitchDefault {

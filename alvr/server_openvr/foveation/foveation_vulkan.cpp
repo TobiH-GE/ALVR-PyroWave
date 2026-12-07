@@ -142,11 +142,12 @@ Device* FindDevice(const void* handle) {
 }
 
 // Index -> NVIDIA rate, the same table as AlvrFoveationRate.
-const VkShadingRatePaletteEntryNV kPaletteEntries[7] = {
+const VkShadingRatePaletteEntryNV kPaletteEntries[8] = {
     VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_PIXEL_NV,       VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X1_PIXELS_NV,
     VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_1X2_PIXELS_NV,  VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X2_PIXELS_NV,
     VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_4X2_PIXELS_NV,  VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X4_PIXELS_NV,
     VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_4X4_PIXELS_NV,
+    VK_SHADING_RATE_PALETTE_ENTRY_NO_INVOCATIONS_NV, // 7: not rendered (ALVR_RATE_CULL)
 };
 constexpr uint32_t kMaxViewports = 16;
 VkShadingRatePaletteNV g_palettes[kMaxViewports];
@@ -1306,7 +1307,7 @@ void SetUpDevice(VkPhysicalDevice physical, VkDevice device, bool multiViewport,
         }
     }
     for (auto& p : g_palettes) {
-        p = { 7, kPaletteEntries };
+        p = { 8, kPaletteEntries };
     }
     d.key = DispatchKey(device);
     g_deviceCount = index + 1;
@@ -1431,8 +1432,47 @@ const char* Conflict(const VkDeviceCreateInfo* info) {
     return nullptr;
 }
 
+// Upscaling's MIP bias (foveation_mipbias.cpp): the game's samplers created with it, where they
+// filter anisotropically and have no bias of their own.
+PFN_vkCreateSampler o_createSampler = nullptr;
+std::atomic<int> g_biasedSamplers { 0 };
+
+VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSampler(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* alloc,
+                                                 VkSampler* sampler) {
+    const float bias = info != nullptr ? MipBias() : 0.f;
+    if (bias != 0.f && !info->unnormalizedCoordinates) {
+        const auto* reduction = reinterpret_cast<const VkSamplerReductionModeCreateInfo*>(
+            FindInChain(info->pNext, VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO)
+        );
+        const bool reduces = reduction != nullptr && reduction->reductionMode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+        if (MipBiasWanted(info->anisotropyEnable == VK_TRUE, info->maxAnisotropy, info->mipLodBias, info->minLod, info->maxLod,
+                          info->compareEnable == VK_TRUE || reduces)) {
+            VkSamplerCreateInfo copy = *info;
+            copy.mipLodBias = bias;
+            const int n = ++g_biasedSamplers;
+            if (n <= 4 || n % 64 == 0) {
+                Log("MIP bias: Vulkan sampler (anisotropic %.0fx) created with bias %.2f (%d so far)\n", info->maxAnisotropy, bias, n);
+            }
+            return o_createSampler(device, &copy, alloc, sampler);
+        }
+    }
+    return o_createSampler(device, info, alloc, sampler);
+}
+
+VkResult CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc, VkDevice* device);
+
 VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc,
                                                 VkDevice* device) {
+    const VkResult result = CreateDevice(physical, info, alloc, device);
+    // The MIP bias for every device of the game, whether it gets a shading rate pattern or not.
+    if (result == VK_SUCCESS && device != nullptr && *device != VK_NULL_HANDLE) {
+        HookDeviceFunction(*device, "vkCreateSampler", (void*)&Hook_CreateSampler, (void**)&o_createSampler);
+    }
+    return result;
+}
+
+// The game's device, with NVIDIA's shading rate image or the KHR attachment where it can have one.
+VkResult CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc, VkDevice* device) {
     if (info == nullptr) {
         return g_createDevice(physical, info, alloc, device);
     }
@@ -1603,15 +1643,10 @@ bool EnsurePool(Device& d, uint32_t family) {
 // %TEMP%\alvr_foveation_dump exists, which it then removes. OpenVR wants the texture in
 // TRANSFER_SRC_OPTIMAL at Submit, so it is copied as it is. Under g_mutex.
 void DumpEye(Device& d, VkQueue queue, uint32_t family, VkImage image, uint32_t width, uint32_t height, uint32_t format) {
-    char temp[MAX_PATH];
-    if (GetTempPathA(MAX_PATH, temp) == 0) {
+    if (!TakeTrigger("alvr_foveation_dump")) {
         return;
     }
-    const std::string trigger = std::string(temp) + "alvr_foveation_dump";
-    if (GetFileAttributesA(trigger.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return;
-    }
-    DeleteFileA(trigger.c_str());
+    const std::string& temp = TempDir();
     const bool wide = format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R16G16B16A16_UNORM;
     const uint32_t bytes = wide ? 8 : 4;
     if (d.copyImageToBuffer == nullptr || !EnsurePool(d, family)) {

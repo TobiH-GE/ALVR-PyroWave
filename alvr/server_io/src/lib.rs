@@ -12,7 +12,7 @@ use alvr_common::{
 };
 use alvr_events::EventType;
 use alvr_packets::{ClientListAction, PathSegment, PathValuePair};
-use alvr_session::{ClientConnectionConfig, SessionConfig, Settings};
+use alvr_session::{settings_schema::Switch, ClientConnectionConfig, SessionConfig, Settings};
 use serde_json as json;
 use std::{
     collections::{hash_map::Entry, HashMap},
@@ -34,8 +34,14 @@ fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
 // profile files (foveation_profiles).
 fn save_rendering(session: &SessionConfig, session_path: &Path) {
     let rendering = session.to_settings().rendering;
+    let hidden_area = match &rendering.hidden_area {
+        Switch::Enabled(config) => json::json!({ "enabled": true, "radius": config.radius, "via_dll": config.via_dll }),
+        Switch::Disabled => json::json!({ "enabled": false }),
+    };
     let value = json::json!({
         "foveated_rendering": { "enabled": rendering.foveated_rendering },
+        "upscaling": { "enabled": rendering.upscaling },
+        "hidden_area": hidden_area,
     });
     if let Ok(text) = json::to_string_pretty(&value) {
         fs::write(session_path.with_file_name("rendering.json"), text).ok();

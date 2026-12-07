@@ -21,6 +21,8 @@ enum Tab {
     Statistics,
     Settings,
     #[cfg(not(target_arch = "wasm32"))]
+    Games,
+    #[cfg(not(target_arch = "wasm32"))]
     Installation,
     Logs,
     Debug,
@@ -37,6 +39,8 @@ pub struct Dashboard {
     connections_tab: DevicesTab,
     statistics_tab: StatisticsTab,
     settings_tab: SettingsTab,
+    #[cfg(not(target_arch = "wasm32"))]
+    games_tab: components::HomeGamesTab,
     #[cfg(not(target_arch = "wasm32"))]
     installation_tab: components::InstallationTab,
     logs_tab: LogsTab,
@@ -64,6 +68,8 @@ impl Dashboard {
                 (Tab::Statistics, "📈  Statistics"),
                 (Tab::Settings, "⚙  Settings"),
                 #[cfg(not(target_arch = "wasm32"))]
+                (Tab::Games, "🎮  Games"),
+                #[cfg(not(target_arch = "wasm32"))]
                 (Tab::Installation, "💾  Installation"),
                 (Tab::Logs, "📝  Logs"),
                 (Tab::Debug, "🐞  Debug"),
@@ -74,6 +80,8 @@ impl Dashboard {
             connections_tab: DevicesTab::new(),
             statistics_tab: StatisticsTab::new(),
             settings_tab: SettingsTab::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            games_tab: components::HomeGamesTab::new(&crate::get_filesystem_layout().session()),
             #[cfg(not(target_arch = "wasm32"))]
             installation_tab: components::InstallationTab::new(),
             logs_tab: LogsTab::new(),
@@ -230,11 +238,21 @@ impl eframe::App for Dashboard {
                         |ui| {
                             ui.add_space(5.0);
 
-                            if connected_to_server {
+                            // The driver runs in SteamVR or in the ALVR-Host (without SteamVR), not
+                            // in both: the dashboard is connected to whichever runs.
+                            let runtimes = crate::steamvr_launcher::runtime_states();
+                            let steamvr_connected = connected_to_server && !runtimes.alvr_host;
+                            let host_connected = connected_to_server && runtimes.alvr_host;
+
+                            if steamvr_connected {
                                 if ui.button("Restart SteamVR").clicked() {
                                     self.restart_steamvr(&mut requests);
                                 }
-                            } else if ui.button("Launch SteamVR").clicked() {
+                            } else if ui
+                                .add_enabled(!runtimes.alvr_host, egui::Button::new("Launch SteamVR"))
+                                .on_disabled_hover_text("Stop the ALVR-Host first")
+                                .clicked()
+                            {
                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
                             }
 
@@ -242,7 +260,7 @@ impl eframe::App for Dashboard {
                                 ui.add_space(5.0);
                                 ui.label(RichText::new("SteamVR:").size(13.0));
                                 ui.add_space(-10.0);
-                                if connected_to_server {
+                                if steamvr_connected {
                                     ui.label(
                                         RichText::new("Connected")
                                             .color(theme::OK_GREEN)
@@ -255,6 +273,37 @@ impl eframe::App for Dashboard {
                                             .size(13.0),
                                     );
                                 }
+                            });
+
+                            ui.add_space(8.0);
+
+                            if runtimes.alvr_host {
+                                if ui.button("Stop ALVR-Host").clicked() {
+                                    crate::steamvr_launcher::LAUNCHER.lock().stop_alvr_host();
+                                }
+                            } else if ui
+                                .add_enabled(!runtimes.steamvr, egui::Button::new("Launch ALVR-Host"))
+                                .on_hover_text(
+                                    "Runs ALVR without SteamVR (in development: the headset shows a test image)",
+                                )
+                                .on_disabled_hover_text("Close SteamVR first")
+                                .clicked()
+                            {
+                                crate::steamvr_launcher::LAUNCHER.lock().launch_alvr_host();
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(5.0);
+                                ui.label(RichText::new("ALVR-Host:").size(13.0));
+                                ui.add_space(-10.0);
+                                let (text, color) = if host_connected {
+                                    ("Connected", theme::OK_GREEN)
+                                } else if runtimes.alvr_host {
+                                    ("Starting", egui::Color32::YELLOW)
+                                } else {
+                                    ("Not running", theme::KO_RED)
+                                };
+                                ui.label(RichText::new(text).color(color).size(13.0));
                             })
                         },
                     )
@@ -276,6 +325,14 @@ impl eframe::App for Dashboard {
                             }
                             Tab::Settings => {
                                 requests.extend(self.settings_tab.ui(ui));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            Tab::Games => {
+                                // "Profile": to Settings -> Profiles with that game's profile.
+                                if let Some((path, name)) = self.games_tab.ui(ui) {
+                                    self.settings_tab.open_profile(&path, &name);
+                                    self.selected_tab = Tab::Settings;
+                                }
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             Tab::Installation => {

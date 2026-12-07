@@ -4,6 +4,7 @@
 #include "alvr_server/FoveatedRenderingShared.h"
 #include "alvr_server/Logger.h"
 #include "alvr_server/bindings.h"
+#include "alvr_server/openvr_driver_wrap.h"
 
 #define PICOJSON_USE_INT64
 #include "alvr_server/include/picojson.h"
@@ -31,13 +32,26 @@ const wchar_t kDllName[] = L"alvr_foveation.dll";
 // The same for 32-bit games.
 const wchar_t kDll32Name[] = L"alvr_foveation32.dll";
 
+// The edges the lenses do not show (rendering.json "hidden_area", or a game's lens mask
+// override): outside a circle around each eye's view axis, radius in the foveation radii's
+// measure (1 is half the eye's width), nothing needs rendering. Games that use SteamVR's hidden
+// area mesh leave it out themselves; with viaDll the DLL also culls it where NVIDIA can
+// (ALVR_RATE_CULL).
+struct HiddenArea {
+    bool enabled = false;
+    float radius = 1.3f;
+    bool viaDll = true;
+};
+
 // One game's settings: a file in foveation_profiles next to session.json, which the dashboard
-// writes; default.json there for every game without one.
+// writes (its Profiles tab); default.json there holds the default values (its Rendering tab) for
+// every game, and every part of a game's profile that does not override them.
 struct Profile {
     std::string name;
     std::string executable;  // file name, lower case
     std::wstring path;       // the program's full path, lower case
-    bool matchPath = false;  // known by its full path rather than its file name
+    bool matchPath = false;  // (before: known by its full path; now always, see SavedProfileFor)
+    bool pathGone = false;   // no path, or its program is not there any more: known by its file name
     bool enabled = true;
     bool matchEncoding = false;
     float innerRadius = 0.3f, midRadius = 0.4f, outerRadius = 0.5f;
@@ -45,15 +59,56 @@ struct Profile {
     float centerShiftX = 0.f, centerShiftY = 0.f;
     std::string eyeOrder;
     int maxRate = 4; // the coarsest shading, per axis: 4 (4x4) or 2 (2x2)
+    // Upscaling: render at renderScale per axis, scaled back up when the frame is composed.
+    bool upscale = false;
+    int upscaleMethod = 0; // GameFoveation::UpscaleMethod
+    float renderScale = 0.8f, sharpness = 0.7f, upscaleRadius = 0.6f;
+    // The MIP bias (FoveatedRenderingShared.h): log2(renderScale) times mipBiasStrength, when on.
+    bool mipBias = true;
+    float mipBiasStrength = 1.f;
+    // Which parts the game sets itself (the others are the defaults, on or off with the
+    // Rendering tab's switches).
+    bool foveationOverride = true, upscalingOverride = true, lensOverride = false;
+    HiddenArea lens;
 };
+
+// A game's profile as it works: its own parts where it overrides them, the defaults' (already
+// with the Rendering tab's switches) for the others.
+Profile Effective(const Profile& p, const Profile& general) {
+    Profile e = p;
+    if (!p.foveationOverride) {
+        e.enabled = general.enabled;
+        e.matchEncoding = general.matchEncoding;
+        e.innerRadius = general.innerRadius, e.midRadius = general.midRadius, e.outerRadius = general.outerRadius;
+        e.favorHorizontal = general.favorHorizontal;
+        e.centerShiftX = general.centerShiftX, e.centerShiftY = general.centerShiftY;
+        e.eyeOrder = general.eyeOrder;
+        e.maxRate = general.maxRate;
+    }
+    if (!p.upscalingOverride) {
+        e.upscale = general.upscale;
+        e.upscaleMethod = general.upscaleMethod;
+        e.renderScale = general.renderScale, e.sharpness = general.sharpness, e.upscaleRadius = general.upscaleRadius;
+        e.mipBias = general.mipBias, e.mipBiasStrength = general.mipBiasStrength;
+    }
+    if (!p.lensOverride) {
+        e.lens = general.lens;
+    }
+    return e;
+}
 
 std::mutex g_mutex;
 HANDLE g_mapping = nullptr;
 AlvrFoveationShared* g_shared = nullptr;
 
-// The dashboard's switch (rendering.json, written by server_io), the default profile and the
-// games' profiles (foveation_profiles), and where the dashboard learns the last game started.
+// The dashboard's switches (rendering.json, written by server_io): foveated rendering (g_master),
+// upscaling and the lens mask for the games that do not override them; the default profile and
+// the games' profiles (foveation_profiles) as read (raw) and as they work (with the switches and
+// the defaults merged in), and where the dashboard learns the last game started.
 bool g_master = false;
+bool g_upscaleMaster = true;
+Profile g_rawGeneral;
+std::vector<Profile> g_rawGames;
 Profile g_general;
 std::vector<Profile> g_games;
 std::wstring g_configPath;
@@ -66,11 +121,15 @@ uint64_t g_profilesStamp = ~0ull;
 std::wstring g_previewPath;
 FILETIME g_previewTime = {};
 bool g_previewPresent = false;
-Profile g_preview;
+Profile g_rawPreview, g_preview;
 std::string g_previewFor;
 std::chrono::steady_clock::time_point g_lastPoll;
 
 float g_tangents[2][4] = { { 1, 1, 1, 1 }, { 1, 1, 1, 1 } };
+bool g_tangentsKnown = false;
+
+HiddenArea g_hiddenArea; // the Rendering tab's (rendering.json)
+HiddenArea g_lens;       // the one the current scene application gets (its override, or the Rendering tab's)
 
 uint32_t g_scenePid = 0;
 std::wstring g_sceneExePath;
@@ -168,7 +227,69 @@ std::wstring Widen(const std::string& s) {
     return out;
 }
 
-Profile ParseProfile(const picojson::value& v) {
+// Format 2 (the dashboard writes it): a block per part, named as in the dashboard; a part that
+// never had values of its own has only "override": false. default.json has the parts' values
+// only (on/off comes from rendering.json).
+Profile ParseProfileV2(const picojson::value& v) {
+    Profile p;
+    // A missing block reads as empty (picojson's get throws on anything but an object).
+    static const picojson::value none;
+    auto in = [](const picojson::value& o, const char* key) -> const picojson::value& {
+        return o.is<picojson::object>() ? o.get(key) : none;
+    };
+    auto number = [&](const picojson::value& o, const char* key, float fallback) {
+        const auto& x = in(o, key);
+        return x.is<double>() ? float(x.get<double>()) : x.is<int64_t>() ? float(x.get<int64_t>()) : fallback;
+    };
+    auto boolean = [&](const picojson::value& o, const char* key, bool fallback) {
+        const auto& x = in(o, key);
+        return x.is<bool>() ? x.get<bool>() : fallback;
+    };
+    auto text = [&](const picojson::value& o, const char* key) {
+        return in(o, key).is<std::string>() ? in(o, key).get<std::string>() : std::string();
+    };
+    p.name = text(v, "name");
+    p.executable = Lower(text(v, "program"));
+    p.path = LowerW(Widen(text(v, "path")));
+    if (p.executable.empty() && !p.path.empty()) {
+        p.executable = Lower(Narrow(p.path.substr(p.path.find_last_of(L"\\/") + 1)));
+    }
+    p.pathGone = p.path.empty() || GetFileAttributesW(p.path.c_str()) == INVALID_FILE_ATTRIBUTES;
+
+    const auto& f = in(v, "foveated_rendering");
+    p.foveationOverride = boolean(f, "override", false);
+    p.enabled = boolean(f, "on", true);
+    p.matchEncoding = text(f, "area") == "encoding";
+    p.innerRadius = number(f, "inner_radius", p.innerRadius);
+    p.midRadius = number(f, "middle_radius", p.midRadius);
+    p.outerRadius = number(f, "outer_radius", p.outerRadius);
+    p.favorHorizontal = boolean(f, "keep_horizontal", p.favorHorizontal);
+    p.centerShiftX = number(f, "center_shift_x", 0.f);
+    p.centerShiftY = number(f, "center_shift_y", 0.f);
+    p.eyeOrder = text(f, "eye_order");
+    p.maxRate = text(f, "coarsest_shading") == "2x2" ? 2 : 4;
+
+    const auto& u = in(v, "upscaling");
+    p.upscalingOverride = boolean(u, "override", false);
+    p.upscale = boolean(u, "on", false);
+    const std::string method = text(u, "method");
+    p.upscaleMethod = method == "nis" ? GameFoveation::UpscaleNis : method == "cas" ? GameFoveation::UpscaleCas : GameFoveation::UpscaleFsr;
+    p.renderScale = std::clamp(number(u, "render_scale", p.renderScale), 0.3f, 1.f);
+    p.sharpness = std::clamp(number(u, "sharpness", p.sharpness), 0.f, 1.f);
+    p.upscaleRadius = std::clamp(number(u, "radius", p.upscaleRadius), 0.f, 100.f);
+    p.mipBias = boolean(u, "mip_bias", p.mipBias);
+    p.mipBiasStrength = std::clamp(number(u, "mip_bias_strength", p.mipBiasStrength), 0.f, 2.f);
+
+    const auto& l = in(v, "lens_mask");
+    p.lensOverride = boolean(l, "override", false);
+    p.lens.enabled = boolean(l, "on", false);
+    p.lens.radius = std::clamp(number(l, "radius", 1.3f), 0.5f, 3.f);
+    p.lens.viaDll = boolean(l, "through_dll", true);
+    return p;
+}
+
+// Format 1 (flat, before 2026-11-30).
+Profile ParseProfileV1(const picojson::value& v) {
     Profile p;
     auto number = [&](const char* key, float fallback) {
         const auto& x = v.get(key);
@@ -183,6 +304,11 @@ Profile ParseProfile(const picojson::value& v) {
     p.executable = Lower(text("executable"));
     p.path = LowerW(Widen(text("path")));
     p.matchPath = boolean("match_path", false);
+    // The file name from the path where a profile has none.
+    if (p.executable.empty() && !p.path.empty()) {
+        p.executable = Lower(Narrow(p.path.substr(p.path.find_last_of(L"\\/") + 1)));
+    }
+    p.pathGone = p.path.empty() || GetFileAttributesW(p.path.c_str()) == INVALID_FILE_ATTRIBUTES;
     p.enabled = boolean("enabled", true);
     p.matchEncoding = text("mode") == "encoding";
     p.innerRadius = number("inner_radius", p.innerRadius);
@@ -193,7 +319,37 @@ Profile ParseProfile(const picojson::value& v) {
     p.centerShiftY = number("center_shift_y", 0.f);
     p.eyeOrder = text("eye_order");
     p.maxRate = number("max_rate", 4.f) < 3.f ? 2 : 4;
+    p.upscale = boolean("upscaling", false);
+    const std::string method = text("upscale_method");
+    p.upscaleMethod = method == "nis" ? GameFoveation::UpscaleNis : method == "cas" ? GameFoveation::UpscaleCas : GameFoveation::UpscaleFsr;
+    p.renderScale = std::clamp(number("render_scale", p.renderScale), 0.3f, 1.f);
+    p.sharpness = std::clamp(number("sharpness", p.sharpness), 0.f, 1.f);
+    p.upscaleRadius = std::clamp(number("upscale_radius", p.upscaleRadius), 0.f, 100.f);
+    p.mipBias = boolean("mip_bias", p.mipBias);
+    p.mipBiasStrength = std::clamp(number("mip_bias_strength", p.mipBiasStrength), 0.f, 2.f);
+    // Which parts it overrides; profiles from before name none: the parts they have values for,
+    // unless ALVR Home made them for a resolution override ("rendering_from_default").
+    const bool fromDefault = boolean("rendering_from_default", false);
+    const auto has = [&](const char* key) { return v.is<picojson::object>() && v.get<picojson::object>().count(key) != 0; };
+    p.foveationOverride = boolean("foveation_override", !fromDefault && (has("enabled") || has("inner_radius")));
+    p.upscalingOverride = boolean("upscaling_override", !fromDefault && has("upscaling"));
+    p.lensOverride = boolean("lens_mask_override", false);
+    const auto& lens = v.get("lens_mask");
+    if (lens.is<picojson::object>()) {
+        p.lens.enabled = lens.get("enabled").is<bool>() && lens.get("enabled").get<bool>();
+        p.lens.radius = lens.get("radius").is<double>() ? std::clamp(float(lens.get("radius").get<double>()), 0.5f, 3.f) : 1.3f;
+        p.lens.viaDll = !lens.get("via_dll").is<bool>() || lens.get("via_dll").get<bool>();
+    }
     return p;
+}
+
+Profile ParseProfile(const picojson::value& v) {
+    if (!v.is<picojson::object>()) {
+        return Profile {}; // not a profile (get would throw)
+    }
+    const auto& format = v.get("format");
+    const double version = format.is<double>() ? format.get<double>() : format.is<int64_t>() ? double(format.get<int64_t>()) : 1.0;
+    return version >= 2 ? ParseProfileV2(v) : ParseProfileV1(v);
 }
 
 bool ReadJson(const std::wstring& path, picojson::value& v) {
@@ -243,6 +399,13 @@ bool LoadConfig() {
             g_configTime = attributes.ftLastWriteTime;
             const auto& fr = v.get("foveated_rendering");
             g_master = fr.get("enabled").is<bool>() && fr.get("enabled").get<bool>();
+            // Older rendering.json files have no switch of its own for upscaling: it went with the other.
+            const auto& up = v.get("upscaling");
+            g_upscaleMaster = up.get("enabled").is<bool>() ? up.get("enabled").get<bool>() : g_master;
+            const auto& ha = v.get("hidden_area");
+            g_hiddenArea.enabled = ha.get("enabled").is<bool>() && ha.get("enabled").get<bool>();
+            g_hiddenArea.radius = ha.get("radius").is<double>() ? std::clamp(float(ha.get("radius").get<double>()), 0.5f, 3.f) : 1.3f;
+            g_hiddenArea.viaDll = !ha.get("via_dll").is<bool>() || ha.get("via_dll").get<bool>();
             changed = true;
         }
     }
@@ -265,7 +428,7 @@ bool LoadConfig() {
                 if (_wcsicmp(data.cFileName, L"default.json") == 0) {
                     p.name = "Default";
                     general = p;
-                } else if (!p.executable.empty() || (p.matchPath && !p.path.empty())) {
+                } else if (!p.executable.empty() || !p.path.empty()) {
                     games.push_back(p);
                 }
             } while (FindNextFileW(find, &data));
@@ -273,8 +436,8 @@ bool LoadConfig() {
         }
         if (complete) {
             g_profilesStamp = stamp;
-            g_general = general;
-            g_games = games;
+            g_rawGeneral = general;
+            g_rawGames = games;
             changed = true;
         }
     }
@@ -285,7 +448,7 @@ bool LoadConfig() {
             picojson::value v;
             if (ReadJson(g_previewPath, v)) {
                 g_previewTime = preview.ftLastWriteTime;
-                g_preview = ParseProfile(v);
+                g_rawPreview = ParseProfile(v);
                 g_previewFor = v.get("for").is<std::string>() ? Lower(v.get("for").get<std::string>()) : std::string();
                 g_previewPresent = true;
                 changed = true;
@@ -295,6 +458,29 @@ bool LoadConfig() {
         g_previewPresent = false;
         changed = true;
     }
+    if (changed) {
+        // The defaults with the Rendering tab's switches; the games' profiles with them merged in.
+        g_general = g_rawGeneral;
+        g_general.name = "Default";
+        g_general.enabled = g_master;
+        g_general.upscale = g_upscaleMaster;
+        g_general.lens = g_hiddenArea;
+        g_games.clear();
+        for (const Profile& p : g_rawGames) {
+            g_games.push_back(Effective(p, g_general));
+        }
+        if (g_previewPresent) {
+            if (g_previewFor == "default") {
+                // The defaults being edited (Rendering tab): with the switches, as the saved ones.
+                g_preview = g_rawPreview;
+                g_preview.enabled = g_master;
+                g_preview.upscale = g_upscaleMaster;
+                g_preview.lens = g_hiddenArea;
+            } else {
+                g_preview = Effective(g_rawPreview, g_general);
+            }
+        }
+    }
     return changed;
 }
 
@@ -302,16 +488,18 @@ bool LoadConfig() {
 // else the default one.
 // The profile for a program, as saved: by its full path where a profile asks so, else by its file
 // name, else the default one.
+// A game's profile is known by its program's full path; by the file name only where the profile
+// has no path or its program is not there any more (the game moved or was installed anew).
 const Profile& SavedProfileFor(const std::string& exe, const std::wstring& path, bool* fromGame) {
     const std::wstring lowerPath = LowerW(path);
     for (const Profile& p : g_games) {
-        if (p.matchPath && !lowerPath.empty() && p.path == lowerPath) {
+        if (!p.path.empty() && !lowerPath.empty() && p.path == lowerPath) {
             *fromGame = true;
             return p;
         }
     }
     for (const Profile& p : g_games) {
-        if (!p.matchPath && !exe.empty() && p.executable == exe) {
+        if (p.pathGone && !exe.empty() && p.executable == exe) {
             *fromGame = true;
             return p;
         }
@@ -462,23 +650,159 @@ ULONGLONG g_previewUntil = 0;
 std::string g_previewValues, g_previewGame;
 constexpr ULONGLONG kPreviewMs = 2000;
 
+// Whether the hidden area (g_lens) covers the point u, v (0..1 across the eye's view).
+bool HiddenAt(int eye, float u, float v) {
+    const float* t = g_tangents[eye];
+    const float du = u - t[0] / (t[0] + t[1]), dv = v - t[2] / (t[2] + t[3]);
+    return 2.f * std::sqrt(du * du + dv * dv) > g_lens.radius;
+}
+
+// The grid's cells under the hidden area, not rendered.
+void ApplyHiddenArea(uint8_t (&rate)[2][ALVR_FOVEATION_GRID][ALVR_FOVEATION_GRID]) {
+    for (int eye = 0; eye < 2; eye++) {
+        for (int y = 0; y < ALVR_FOVEATION_GRID; y++) {
+            for (int x = 0; x < ALVR_FOVEATION_GRID; x++) {
+                if (HiddenAt(eye, (x + 0.5f) / ALVR_FOVEATION_GRID, (y + 0.5f) / ALVR_FOVEATION_GRID)) {
+                    rate[eye][y][x] = ALVR_RATE_CULL;
+                }
+            }
+        }
+    }
+}
+
 void UpdatePreview(const AlvrFoveationShared& block, const Profile& p) {
     char values[256];
-    snprintf(values, sizeof(values), "%d %d %d %.4f %.4f %.4f %d %.4f %.4f %d", int(g_master), int(p.enabled), int(p.matchEncoding),
-             p.innerRadius, p.midRadius, p.outerRadius, int(p.favorHorizontal), p.centerShiftX, p.centerShiftY, p.maxRate);
+    snprintf(values, sizeof(values), "%d %d %.4f %.4f %.4f %d %.4f %.4f %d %d %.4f", int(p.enabled), int(p.matchEncoding),
+             p.innerRadius, p.midRadius, p.outerRadius, int(p.favorHorizontal), p.centerShiftX, p.centerShiftY, p.maxRate,
+             int(g_lens.enabled), g_lens.radius);
+    // The zones as the game gets them, and the hidden area even where the game gets no foveated
+    // rendering (SteamVR's mesh hides it there): black in the preview.
+    const bool shown = block.enabled || g_lens.enabled;
     std::lock_guard<std::mutex> lock(g_previewMutex);
     static_assert(sizeof(g_previewRates) == sizeof(block.rate), "the preview holds the block's grid");
-    std::memcpy(g_previewRates, block.rate, sizeof(g_previewRates));
-    if (!g_previewValues.empty() && g_previewGame == g_sceneExe && values != g_previewValues && block.enabled) {
+    if (block.enabled) {
+        std::memcpy(g_previewRates, block.rate, sizeof(g_previewRates));
+    } else {
+        std::memset(g_previewRates, ALVR_RATE_1X1, sizeof(g_previewRates));
+    }
+    if (g_lens.enabled) {
+        ApplyHiddenArea(g_previewRates);
+    }
+    if (!g_previewValues.empty() && g_previewGame == g_sceneExe && values != g_previewValues && shown) {
         g_previewUntil = GetTickCount64() + kPreviewMs;
-    } else if (!block.enabled) {
+    } else if (!shown) {
         g_previewUntil = 0;
     }
     g_previewValues = values;
     g_previewGame = g_sceneExe;
 }
 
-// The block from the settings for the current scene application. Returns whether it is on.
+// SteamVR's hidden area mesh of the headset (the lenses' invisible edges, g_lens): games that ask
+// for it (Unity, Unreal, Valve's) leave those pixels out themselves. Set again whenever it or the
+// eyes' fields of view change, also when a game with a lens mask override of its own starts; a
+// game reads it when it starts (one that reads it very early gets its own only from its second
+// start on).
+void UpdateHiddenAreaMesh() {
+    if (!g_tangentsKnown) {
+        return; // the headset is not there yet
+    }
+    static HiddenArea applied;
+    static float appliedTangents[2][4] = {};
+    static bool once = false;
+    if (once && applied.enabled == g_lens.enabled && applied.radius == g_lens.radius
+        && std::memcmp(appliedTangents, g_tangents, sizeof(g_tangents)) == 0) {
+        return;
+    }
+    once = true;
+    applied = g_lens;
+    std::memcpy(appliedTangents, g_tangents, sizeof(g_tangents));
+    vr::CVRHiddenAreaHelpers hidden(vr::VRPropertiesRaw());
+    vr::CVRPropertyHelpers properties(vr::VRPropertiesRaw());
+    const auto container = properties.TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+    auto erase = [&](int eye, int type) {
+        properties.EraseProperty(container, vr::ETrackedDeviceProperty(vr::Prop_DisplayHiddenArea_Binary_Start + type * 2 + eye));
+    };
+    for (int eye = 0; eye < 2; eye++) {
+        if (!g_lens.enabled) {
+            for (int type = 0; type < vr::k_eHiddenAreaMesh_Max; type++) {
+                erase(eye, type);
+            }
+            continue;
+        }
+        // Around the view axis: per direction the circle's edge, clamped to the eye's square, and
+        // where the ray leaves the square; the square's corners are directions of their own.
+        const float* t = g_tangents[eye];
+        const float cu = t[0] / (t[0] + t[1]), cv = t[2] / (t[2] + t[3]), r = 0.5f * g_lens.radius;
+        const float twoPi = 6.2831853f;
+        std::vector<float> angles;
+        const int steps = 96;
+        for (int i = 0; i < steps; i++) {
+            angles.push_back(twoPi * i / steps);
+        }
+        const float corners[4] = { std::atan2(-cv, 1.f - cu), std::atan2(-cv, -cu), std::atan2(1.f - cv, -cu),
+                                   std::atan2(1.f - cv, 1.f - cu) };
+        for (float corner : corners) {
+            angles.push_back(corner < 0.f ? corner + twoPi : corner);
+        }
+        std::sort(angles.begin(), angles.end());
+        auto toSquare = [&](float a) {
+            const float x = std::cos(a), y = std::sin(a);
+            float d = 1e9f;
+            if (x > 1e-6f) d = (std::min)(d, (1.f - cu) / x);
+            if (x < -1e-6f) d = (std::min)(d, -cu / x);
+            if (y > 1e-6f) d = (std::min)(d, (1.f - cv) / y);
+            if (y < -1e-6f) d = (std::min)(d, -cv / y);
+            return d;
+        };
+        auto at = [&](float a, float d) {
+            vr::HmdVector2_t point;
+            point.v[0] = cu + d * std::cos(a);
+            point.v[1] = cv + d * std::sin(a);
+            return point;
+        };
+        vr::HmdVector2_t centre;
+        centre.v[0] = cu;
+        centre.v[1] = cv;
+        std::vector<vr::HmdVector2_t> standard, inverse, loop;
+        for (size_t i = 0; i < angles.size(); i++) {
+            const float a0 = angles[i], a1 = angles[(i + 1) % angles.size()];
+            const float s0 = toSquare(a0), s1 = toSquare(a1);
+            const float i0 = (std::min)(r, s0), i1 = (std::min)(r, s1);
+            loop.push_back(at(a0, i0));
+            inverse.push_back(centre);
+            inverse.push_back(at(a0, i0));
+            inverse.push_back(at(a1, i1));
+            if (i0 < s0 - 1e-5f || i1 < s1 - 1e-5f) {
+                standard.push_back(at(a0, i0));
+                standard.push_back(at(a0, s0));
+                standard.push_back(at(a1, s1));
+                standard.push_back(at(a0, i0));
+                standard.push_back(at(a1, s1));
+                standard.push_back(at(a1, i1));
+            }
+        }
+        const vr::EVREye e = eye == 0 ? vr::Eye_Left : vr::Eye_Right;
+        if (standard.empty()) {
+            erase(eye, vr::k_eHiddenAreaMesh_Standard);
+        } else {
+            hidden.SetHiddenArea(e, vr::k_eHiddenAreaMesh_Standard, standard.data(), uint32_t(standard.size()));
+        }
+        hidden.SetHiddenArea(e, vr::k_eHiddenAreaMesh_Inverse, inverse.data(), uint32_t(inverse.size()));
+        hidden.SetHiddenArea(e, vr::k_eHiddenAreaMesh_LineLoop, loop.data(), uint32_t(loop.size()));
+    }
+    if (g_lens.enabled) {
+        Info("Hidden area mesh for SteamVR: radius %.2f around the view axes\n", g_lens.radius);
+    } else {
+        Info("Hidden area mesh for SteamVR: none\n");
+    }
+}
+
+// The scene application's upscaling, for the frame render (CurrentUpscaling).
+std::mutex g_upscaleMutex;
+GameFoveation::Upscaling g_upscaling;
+
+// The block from the settings for the current scene application. Returns whether the DLL is
+// wanted in it (foveated rendering or upscaling on).
 bool Write() {
     if (g_shared == nullptr) {
         return false;
@@ -487,8 +811,9 @@ bool Write() {
     std::memset(&block, 0, sizeof(block));
     bool fromGame = false;
     const Profile& p = Resolve(&fromGame);
+    g_lens = p.lens;
     char description[256] = "off";
-    bool on = g_master && p.enabled;
+    bool on = p.enabled;
     if (on) {
         if (p.matchEncoding) {
             on = FillEncoding(block, description, sizeof(description));
@@ -508,27 +833,58 @@ bool Write() {
             strncat_s(description, ", at most 2x2", _TRUNCATE);
         }
     }
+    if (on && g_lens.enabled && g_lens.viaDll) {
+        ApplyHiddenArea(block.rate);
+    }
     block.enabled = on;
     UpdatePreview(block, p);
-    const std::string text =std::string(g_sceneExe.empty() ? "no game" : g_sceneExe) + (fromGame ? " (profile \"" + p.name + "\"): " : " (default profile): ")
-        + description + (p.eyeOrder.empty() || !on ? "" : ", eye order " + p.eyeOrder);
+    UpdateHiddenAreaMesh();
+    // The DLL is wanted for foveated rendering or for the render scale of upscaling; the frame
+    // render scales up whatever comes smaller than the eyes when upscaling is on.
+    const bool wanted = on || p.upscale;
+    {
+        std::lock_guard<std::mutex> upscaleLock(g_upscaleMutex);
+        g_upscaling = { p.upscale, p.upscaleMethod, p.renderScale, p.sharpness, p.upscaleRadius };
+    }
+    const std::string overrides = !fromGame ? std::string()
+        : std::string(", own: ") + (p.foveationOverride ? "foveation " : "") + (p.upscalingOverride ? "upscaling " : "") + (p.lensOverride ? "lens mask" : "")
+              + (!p.foveationOverride && !p.upscalingOverride && !p.lensOverride ? "nothing" : "");
+    const std::string text = std::string(g_sceneExe.empty() ? "no game" : g_sceneExe) + (fromGame ? " (profile \"" + p.name + "\"" + overrides + "): " : " (defaults): ")
+        + description + (p.eyeOrder.empty() || !on ? "" : ", eye order " + p.eyeOrder)
+        + (g_lens.enabled ? ", lens mask " + std::to_string(int(std::lround(g_lens.radius * 100))) + " %" : "");
     if (text != g_lastDescription) {
         g_lastDescription = text;
         Info("Foveated rendering in the game, %s", text.c_str());
     }
 
-    // Games whose profile turns foveated rendering off: the DLL stays out of them.
-    int excluded = 0;
+    // Games whose profile turns foveated rendering and upscaling off: the DLL stays out of them.
+    // Games whose profile upscales: the render scale the DLL gives them as they start.
+    // The MIP bias of a profile that upscales: as fine as the full render size, by its strength.
+    auto mipBias = [](const Profile& profile) {
+        return profile.mipBias && profile.renderScale < 1.f ? profile.mipBiasStrength * std::log2(profile.renderScale) : 0.f;
+    };
+    int excluded = 0, scaled = 0;
     for (const Profile& profile : g_games) {
-        if (!profile.enabled && !profile.executable.empty() && excluded < ALVR_FOVEATION_EXCLUDED) {
+        if (!profile.enabled && !profile.upscale && !profile.executable.empty() && excluded < ALVR_FOVEATION_EXCLUDED) {
             strncpy_s(block.excluded[excluded++], profile.executable.c_str(), _TRUNCATE);
         }
+        if (profile.upscale && profile.renderScale < 1.f && !profile.executable.empty() && scaled < ALVR_FOVEATION_SCALED) {
+            strncpy_s(block.scaledExe[scaled], profile.executable.c_str(), _TRUNCATE);
+            block.scaledMipBias[scaled] = mipBias(profile);
+            block.scaledRenderScale[scaled++] = profile.renderScale;
+        }
     }
+    block.defaultRenderScale = g_general.upscale ? g_general.renderScale : 1.f;
+    block.defaultMipBias = g_general.upscale ? mipBias(g_general) : 0.f;
     // Nothing new (another scene application with the same settings): the DLL keeps its patterns.
     if (g_shared->enabled == block.enabled && std::memcmp(g_shared->eyeOrder, block.eyeOrder, sizeof(block.eyeOrder)) == 0
         && std::memcmp(g_shared->rate, block.rate, sizeof(block.rate)) == 0
-        && std::memcmp(g_shared->excluded, block.excluded, sizeof(block.excluded)) == 0 && g_shared->sequence != 0) {
-        return on;
+        && std::memcmp(g_shared->excluded, block.excluded, sizeof(block.excluded)) == 0
+        && std::memcmp(g_shared->scaledExe, block.scaledExe, sizeof(block.scaledExe)) == 0
+        && std::memcmp(g_shared->scaledRenderScale, block.scaledRenderScale, sizeof(block.scaledRenderScale)) == 0
+        && std::memcmp(g_shared->scaledMipBias, block.scaledMipBias, sizeof(block.scaledMipBias)) == 0 && g_shared->defaultMipBias == block.defaultMipBias
+        && g_shared->defaultRenderScale == block.defaultRenderScale && g_shared->sequence != 0) {
+        return wanted;
     }
     // Seqlock: odd while writing, the DLL takes only a copy between two equal even values. Made odd
     // from whatever it was, so a block left odd (by a test tool) does not stay unreadable.
@@ -539,9 +895,14 @@ bool Write() {
     std::memcpy(g_shared->eyeOrder, block.eyeOrder, sizeof(block.eyeOrder));
     std::memcpy(g_shared->rate, block.rate, sizeof(block.rate));
     std::memcpy(g_shared->excluded, block.excluded, sizeof(block.excluded));
+    std::memcpy(g_shared->scaledExe, block.scaledExe, sizeof(block.scaledExe));
+    std::memcpy(g_shared->scaledRenderScale, block.scaledRenderScale, sizeof(block.scaledRenderScale));
+    g_shared->defaultRenderScale = block.defaultRenderScale;
+    std::memcpy(g_shared->scaledMipBias, block.scaledMipBias, sizeof(block.scaledMipBias));
+    g_shared->defaultMipBias = block.defaultMipBias;
     MemoryBarrier();
     g_shared->sequence = writing + 1;
-    return on;
+    return wanted;
 }
 
 // Where an exported function of a 32-bit DLL file sits in it (its RVA), 0 when it is not there or
@@ -737,17 +1098,37 @@ void RegisterLayer(bool on) {
     RegCloseKey(key);
 }
 
-bool AnyEnabled() {
-    bool any = g_general.enabled;
-    for (const Profile& profile : g_games) {
-        any |= profile.enabled;
+// The guides probe: while the file alvr_guides_probe is in the temp directory, the DLL is loaded
+// into every VR game, also with foveated rendering and upscaling off, and only looks there for
+// depth and motion vectors the game could hand over (foveation/foveation_guides.cpp writes what
+// it finds to alvr_foveation.log); it hooks nothing then. For finding out per game whether taking
+// those over is worth building; without the file nothing changes.
+bool GuidesProbe() {
+    // Parked (2026-11-17) with the game's own motion vectors: the file has no effect in this build.
+    const bool parked = true;
+    if (parked) {
+        return false;
     }
-    return g_master && any;
+    char path[MAX_PATH];
+    const DWORD n = GetTempPathA(MAX_PATH, path);
+    if (n == 0 || n > MAX_PATH - 32) {
+        return false;
+    }
+    strcat_s(path, "alvr_guides_probe");
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool AnyEnabled() {
+    bool any = GuidesProbe() || g_general.enabled || g_general.upscale;
+    for (const Profile& profile : g_games) {
+        any |= profile.enabled || profile.upscale;
+    }
+    return any;
 }
 
 // Loads the DLL into the current scene application if it is on for it and not loaded yet.
 void InjectIfOn(bool on) {
-    if (!on || g_scenePid == 0 || g_sceneExePath.empty() || !g_injected.insert(g_scenePid).second) {
+    if ((!on && !GuidesProbe()) || g_scenePid == 0 || g_sceneExePath.empty() || !g_injected.insert(g_scenePid).second) {
         return;
     }
     std::thread(Inject, g_scenePid, g_sceneExePath).detach();
@@ -822,7 +1203,7 @@ void OnProcessStarted(DWORD pid) {
         return;
     }
     WriteLastGame(name, exe);
-    if (!g_master || !p.enabled || !g_injected.insert(pid).second) {
+    if (!(p.enabled || p.upscale || GuidesProbe()) || !g_injected.insert(pid).second) {
         return;
     }
     Info("Foveated rendering in the game: %s started, loading the DLL now", name.c_str());
@@ -913,6 +1294,7 @@ void GameFoveation::SetViewTangents(const float left[4], const float right[4]) {
     }
     std::memcpy(g_tangents[0], left, sizeof(g_tangents[0]));
     std::memcpy(g_tangents[1], right, sizeof(g_tangents[1]));
+    g_tangentsKnown = true;
     Write();
 }
 
@@ -924,6 +1306,11 @@ bool GameFoveation::Preview(uint8_t (&rates)[2][128][128]) {
     }
     std::memcpy(rates, g_previewRates, sizeof(rates));
     return true;
+}
+
+GameFoveation::Upscaling GameFoveation::CurrentUpscaling() {
+    std::lock_guard<std::mutex> lock(g_upscaleMutex);
+    return g_upscaling;
 }
 
 void GameFoveation::OnSceneApplication(uint32_t pid) {

@@ -64,12 +64,45 @@ void Log(const char* format, ...) {
     fclose(file);
 }
 
+const std::string& TempDir() {
+    static const std::string dir = [] {
+        char path[MAX_PATH];
+        const DWORD n = GetTempPathA(MAX_PATH, path);
+        return n == 0 || n >= MAX_PATH ? std::string() : std::string(path, n);
+    }();
+    return dir;
+}
+
+bool TakeTrigger(const char* name) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, ULONGLONG> lastLook;
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ULONGLONG& last = lastLook[name];
+        if (now - last < 250) {
+            return false;
+        }
+        last = now;
+    }
+    if (TempDir().empty()) {
+        return false;
+    }
+    const std::string path = TempDir() + name;
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    DeleteFileA(path.c_str());
+    return true;
+}
+
 std::mutex g_mutex;
 EyeSubmit g_eyes[2];
 Layout g_layout = Layout::None;
 AlvrFoveationShared g_params {};
 std::set<void*> g_eyeImages[2];
 std::atomic<bool> g_openXr { false };
+std::atomic<bool> g_openVrGame { false };
 
 namespace {
 
@@ -89,7 +122,8 @@ uint8_t RateAt(const AlvrFoveationShared& p, int eye, float u0, float u1, float 
     const int n = ALVR_FOVEATION_GRID;
     auto cell = [&](float t) { return std::clamp(int(std::floor(t * n)), 0, n - 1); };
     const int x0 = cell(u0), x1 = cell(u1 - 1e-6f), y0 = cell(v0), y1 = cell(v1 - 1e-6f);
-    int rx = 4, ry = 4;
+    // 8: not rendered (ALVR_RATE_CULL), only where every cell the tile touches is.
+    int rx = 8, ry = 8;
     for (int y = y0; y <= y1; y++) {
         for (int x = x0; x <= x1; x++) {
             const uint8_t r = p.rate[eye][y][x];
@@ -221,7 +255,10 @@ std::vector<uint8_t> PatternData(int kind, UINT width, UINT height, UINT tileWid
                     rx = std::min(rx, AlvrFoveationRateX(other));
                     ry = std::min(ry, AlvrFoveationRateY(other));
                 }
-                data[(size_t(s) * tilesY + y) * tilesX + x] = AlvrFoveationRateIndex(std::min(rx, coarsest), std::min(ry, coarsest));
+                // (Not rendered stays so: the 2x2 limit is about what is drawn.)
+                data[(size_t(s) * tilesY + y) * tilesX + x] = rx >= 8 && ry >= 8
+                    ? uint8_t(ALVR_RATE_CULL)
+                    : AlvrFoveationRateIndex(std::min(rx, coarsest), std::min(ry, coarsest));
             }
         }
     }
@@ -288,7 +325,7 @@ bool g_vrsAvailable = false;
 bool g_d3dFailed = false;
 
 // Table index (AlvrFoveationRate) -> NVIDIA shading rate. The pattern stores the index per 16x16 tile.
-const NV_PIXEL_SHADING_RATE kRates[7] = {
+const NV_PIXEL_SHADING_RATE kRates[8] = {
     NV_PIXEL_X1_PER_RASTER_PIXEL,      // 0: 1x1
     NV_PIXEL_X1_PER_2X1_RASTER_PIXELS, // 1: 2 wide
     NV_PIXEL_X1_PER_1X2_RASTER_PIXELS, // 2: 2 high
@@ -296,6 +333,7 @@ const NV_PIXEL_SHADING_RATE kRates[7] = {
     NV_PIXEL_X1_PER_4X2_RASTER_PIXELS, // 4
     NV_PIXEL_X1_PER_2X4_RASTER_PIXELS, // 5
     NV_PIXEL_X1_PER_4X4_RASTER_PIXELS, // 6
+    NV_PIXEL_X0_CULL_RASTER_PIXELS,    // 7: not rendered (the edges the lenses do not show)
 };
 
 // The patterns made so far, per target, driver parameters and eyes (EyesKey): a game with dynamic
@@ -416,7 +454,7 @@ bool SetRates(ID3D11DeviceContext* context, bool on) {
     for (auto& vp : viewports) {
         vp.enableVariablePixelShadingRate = on;
         for (int i = 0; i < NV_MAX_PIXEL_SHADING_RATES; i++) {
-            vp.shadingRateTable[i] = on && i < 7 ? kRates[i] : NV_PIXEL_X1_PER_RASTER_PIXEL;
+            vp.shadingRateTable[i] = on && i < 8 ? kRates[i] : NV_PIXEL_X1_PER_RASTER_PIXEL;
         }
     }
     NV_D3D11_VIEWPORTS_SHADING_RATE_DESC desc = {};
@@ -506,7 +544,25 @@ void LogViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT
     if (it == g_boundTargets.end() || (it->second.kind < 0 && !trace) || count == 0 || viewports == nullptr || !g_params.enabled) {
         return;
     }
-    static std::set<std::string> logged;
+    // Each combination once, told apart by its numbers before any text is made: this runs for
+    // every RSSetViewports on an eye target, many times per frame.
+    static std::set<uint64_t> logged;
+    if (!trace) {
+        if (logged.size() >= 64) {
+            return;
+        }
+        uint64_t key = 1469598103934665603ull; // FNV-1a
+        auto mix = [&key](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+        mix(it->second.width);
+        mix(count);
+        for (UINT i = 0; i < std::min(count, 4u); i++) {
+            mix(uint64_t(int64_t(viewports[i].TopLeftX)) << 32 | uint32_t(int32_t(viewports[i].TopLeftY)));
+            mix(uint64_t(int64_t(viewports[i].Width)) << 32 | uint32_t(int32_t(viewports[i].Height)));
+        }
+        if (!logged.insert(key).second) {
+            return;
+        }
+    }
     std::string text;
     for (UINT i = 0; i < std::min(count, 4u); i++) {
         char vp[64];
@@ -515,7 +571,7 @@ void LogViewports(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT
     }
     if (trace) {
         Log("trace   viewports %u:%s\n", count, text.c_str());
-    } else if (logged.size() < 64 && logged.insert(std::to_string(it->second.width) + text).second) {
+    } else {
         Log("Viewports on eye target %ux%u (kind %d): %u:%s\n", it->second.width, it->second.height, it->second.kind, count, text.c_str());
     }
 }
@@ -716,6 +772,8 @@ void InitD3D11(ID3D11Texture2D* texture) {
     }
     texture->GetDevice(&g_device);
     g_device->GetImmediateContext(&g_context);
+    // Upscaling's MIP bias needs no NVIDIA GPU: in place before the checks below.
+    D3d11MipBiasInstall(g_device.Get());
     if (NvAPI_Initialize() != NVAPI_OK) {
         Log("NVAPI is not available (no NVIDIA GPU?), foveated rendering off\n");
         g_d3dFailed = true;
@@ -757,15 +815,10 @@ void InitD3D11(ID3D11Texture2D* texture) {
 // width, height, 3, 0; then the pixels. Next to it alvr_foveation_pattern.raw, the pattern the DLL
 // makes for a target of the texture's size: header tiles x, tiles y, slices, kind; the rate indices.
 void DumpEyeD3D11(ID3D11Texture2D* texture, const vr::VRTextureBounds_t& bounds, const char* suffix) {
-    char temp[MAX_PATH];
-    if (GetTempPathA(MAX_PATH, temp) == 0) {
+    if (!TakeTrigger((std::string("alvr_foveation_dump") + suffix).c_str())) {
         return;
     }
-    const std::string trigger = std::string(temp) + "alvr_foveation_dump" + suffix;
-    if (GetFileAttributesA(trigger.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return;
-    }
-    DeleteFileA(trigger.c_str());
+    const std::string& temp = TempDir();
     D3D11_TEXTURE2D_DESC td;
     texture->GetDesc(&td);
     const bool whole = g_layout == Layout::Combined;
@@ -865,6 +918,13 @@ void OnSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureB
     if (texture == nullptr || texture->handle == nullptr || (eye != vr::Eye_Left && eye != vr::Eye_Right)) {
         return;
     }
+    if (GuidesOnly()) {
+        GuidesSubmit(eye, texture);
+        return;
+    }
+    if (eye == vr::Eye_Right) {
+        D3d11MipBiasRefresh();
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     void* handle = nullptr;
     UINT width = 0, height = 0, arraySize = 1;
@@ -887,14 +947,10 @@ void OnSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureB
         DumpEyeD3D11(d3d, bounds != nullptr ? *bounds : vr::VRTextureBounds_t { 0, 0, 1, 1 }, eye == vr::Eye_Left ? "" : "_right");
         if (eye == vr::Eye_Right) {
             // The frame trace: from this Submit to the next.
-            char trigger[MAX_PATH];
-            const DWORD n = GetTempPathA(MAX_PATH, trigger);
             if (g_tracing) {
                 g_tracing = false;
                 Log("trace end\n");
-            } else if (n > 0 && n < MAX_PATH - 32 && strcat_s(trigger, "alvr_foveation_trace") == 0
-                       && GetFileAttributesA(trigger) != INVALID_FILE_ATTRIBUTES) {
-                DeleteFileA(trigger);
+            } else if (TakeTrigger("alvr_foveation_trace")) {
                 g_tracing = true;
                 Log("trace of one frame:\n");
             }
@@ -992,17 +1048,17 @@ void OnSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureB
         if (ReadShared(params, g_paramsSequence)) {
             g_paramsSequence = params.sequence;
             g_params = params;
-            int count[7] = {};
+            int count[8] = {};
             for (int y = 0; y < ALVR_FOVEATION_GRID; y++) {
                 for (int x = 0; x < ALVR_FOVEATION_GRID; x++) {
-                    count[std::min<int>(params.rate[0][y][x], 6)]++;
+                    count[std::min<int>(params.rate[0][y][x], 7)]++;
                 }
             }
             const double cells = ALVR_FOVEATION_GRID * ALVR_FOVEATION_GRID / 100.0;
             Log("Foveation from the driver: %s, eye order \"%.*s\"; left eye 1x1 %.0f %%, 2x1/1x2 %.0f %%, 2x2 %.0f %%, 4x2/2x4 %.0f %%, "
-                "4x4 %.0f %%\n",
+                "4x4 %.0f %%, not rendered %.0f %%\n",
                 params.enabled ? "on" : "off", int(sizeof(params.eyeOrder)), params.eyeOrder, count[0] / cells, (count[1] + count[2]) / cells,
-                count[3] / cells, (count[4] + count[5]) / cells, count[6] / cells);
+                count[3] / cells, (count[4] + count[5]) / cells, count[6] / cells, count[7] / cells);
         }
     }
     if (vulkan != nullptr) {
@@ -1040,7 +1096,7 @@ thread_local int g_submitDepth = 0;
 template <int N>
 vr::EVRCompositorError ALVR_METHOD CppSubmit(ALVR_SELF, vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds,
                                              vr::EVRSubmitFlags flags) {
-    if (g_submitDepth++ == 0 && !g_openXr) {
+    if (g_submitDepth++ == 0 && (!g_openXr || g_openVrGame)) {
         OnSubmit(eye, texture, bounds, flags);
     }
     const auto result = g_cppSubmit[N](ALVR_PASS(self), eye, texture, bounds, flags);
@@ -1051,7 +1107,7 @@ vr::EVRCompositorError ALVR_METHOD CppSubmit(ALVR_SELF, vr::EVREye eye, const vr
 template <int N>
 vr::EVRCompositorError __stdcall FnSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds,
                                           vr::EVRSubmitFlags flags) {
-    if (g_submitDepth++ == 0 && !g_openXr) {
+    if (g_submitDepth++ == 0 && (!g_openXr || g_openVrGame)) {
         OnSubmit(eye, texture, bounds, flags);
     }
     const auto result = g_fnSubmit[N](eye, texture, bounds, flags);
@@ -1124,10 +1180,52 @@ void HookCompositor(const char* name, void* compositor) {
 using VrGetGenericInterfaceFn = void*(__cdecl*)(const char*, vr::EVRInitError*);
 VrGetGenericInterfaceFn g_vrGetGenericInterface = nullptr;
 
+// IVRSystem::GetRecommendedRenderTargetSize (the first method of every version, and of its C
+// function table): the render size lowered for upscaling (fov::ScaleRenderSize).
+using CppRenderSizeFn = void(ALVR_METHOD*)(ALVR_SELF, uint32_t*, uint32_t*);
+using FnRenderSizeFn = void(__stdcall*)(uint32_t*, uint32_t*);
+CppRenderSizeFn g_cppRenderSize = nullptr;
+FnRenderSizeFn g_fnRenderSize = nullptr;
+
+void ALVR_METHOD CppRenderSize(ALVR_SELF, uint32_t* width, uint32_t* height) {
+    g_cppRenderSize(ALVR_PASS(self), width, height);
+    if (width != nullptr && height != nullptr) {
+        ScaleRenderSize(*width, *height, "OpenVR GetRecommendedRenderTargetSize");
+    }
+}
+
+void __stdcall FnRenderSize(uint32_t* width, uint32_t* height) {
+    g_fnRenderSize(width, height);
+    if (width != nullptr && height != nullptr) {
+        ScaleRenderSize(*width, *height, "OpenVR GetRecommendedRenderTargetSize");
+    }
+}
+
+void HookSystem(const char* name, void* system) {
+    const bool table = strncmp(name, "FnTable:", 8) == 0;
+    void* target = table ? reinterpret_cast<void**>(system)[0] : (*reinterpret_cast<void***>(system))[0];
+    std::lock_guard<std::mutex> lock(g_submitHookMutex);
+    void** original = table ? (void**)&g_fnRenderSize : (void**)&g_cppRenderSize;
+    if (*original != nullptr) {
+        return; // one per kind: the versions share the function
+    }
+    void* detour = table ? (void*)&FnRenderSize : (void*)&CppRenderSize;
+    if (MH_CreateHook(target, detour, original) != MH_OK || MH_EnableHook(target) != MH_OK) {
+        *original = nullptr;
+        Log("The game asked for %s: render size NOT hooked\n", name);
+    }
+}
+
 void* __cdecl Hook_VrGetGenericInterface(const char* name, vr::EVRInitError* error) {
     void* result = g_vrGetGenericInterface(name, error);
+    if (result != nullptr && name != nullptr && strncmp(name, "IVR", 3) == 0 && !g_openVrGame.exchange(true) && g_openXr) {
+        Log("An OpenVR game through an OpenXR runtime (OpenComposite): the eyes come from its Submit\n");
+    }
     if (result != nullptr && name != nullptr && strstr(name, "IVRCompositor_") != nullptr) {
         HookCompositor(name, result);
+    }
+    if (result != nullptr && name != nullptr && strstr(name, "IVRSystem_") != nullptr) {
+        HookSystem(name, result);
     }
     return result;
 }
@@ -1208,12 +1306,41 @@ bool fov::InitMinHook() {
 
 void fov::SubmitEye(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, vr::EVRSubmitFlags flags) {
     OnSubmit(eye, texture, bounds, flags);
+    if (eye == vr::Eye_Right) {
+        GuidesTick();
+    }
 }
 
 namespace {
 
 DWORD WINAPI InitThread(void*) {
     Log("Loaded into the game\n");
+    if (GuidesOnly()) {
+        Log("alvr_guides_probe is in the temp directory: only looking for depth and motion vectors; of the game only "
+            "Streamline's calls and OpenVR's Submit are read along\n");
+        // OpenVR's Submit, for the HUD experiment (GuidesSubmit): caught as the game asks
+        // openvr_api.dll for its compositor, as below.
+        if (HANDLE watcher = CreateThread(nullptr, 0, [](void*) -> DWORD {
+                if (!InitMinHook()) {
+                    return 0;
+                }
+                for (int i = 0; i < 300000; i++) {
+                    if (HMODULE openvr = GetModuleHandleW(L"openvr_api.dll")) {
+                        void* target = reinterpret_cast<void*>(GetProcAddress(openvr, "VR_GetGenericInterface"));
+                        const bool hooked = target != nullptr
+                            && MH_CreateHook(target, (void*)&Hook_VrGetGenericInterface, (void**)&g_vrGetGenericInterface) == MH_OK
+                            && MH_EnableHook(target) == MH_OK;
+                        Log("Guides: %s\n", hooked ? "VR_GetGenericInterface hooked, for the game's Submit" : "cannot hook VR_GetGenericInterface");
+                        return 0;
+                    }
+                    Sleep(2);
+                }
+                return 0;
+            }, nullptr, 0, nullptr)) {
+            CloseHandle(watcher);
+        }
+        GuidesLoop();
+    }
     if (!DriverPresent()) {
         Log("No foveation parameters from the driver, staying idle\n");
         return 0;
@@ -1415,6 +1542,38 @@ bool fov::AntiCheatProcess() {
 
 // Access violations and the like, logged with the module they happen in before the game's own
 // handling (which may end it silently): tells whether the DLL is at fault when a game quits.
+// The first values on the stack that point into a loaded module, as module+offset: the callers of
+// code that is gone (a fault at an address in no module, i.e. a call into an unloaded DLL).
+void LogStackCallers(const CONTEXT* context, int scan = 64, int wanted = 6) {
+#ifdef _WIN64
+    const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(context->Rsp);
+#else
+    const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(context->Esp);
+#endif
+    char line[2048] = "Fault: callers on the stack:";
+    int found = 0;
+    for (int i = 0; i < scan && found < wanted; i++) {
+        uintptr_t value = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), stack + i, &value, sizeof(value), nullptr)) {
+            break;
+        }
+        HMODULE module = nullptr;
+        if (value == 0 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                              reinterpret_cast<LPCSTR>(value), &module)) {
+            continue;
+        }
+        char name[MAX_PATH] = "?";
+        GetModuleFileNameA(module, name, MAX_PATH);
+        const char* file = strrchr(name, '\\');
+        char part[96];
+        snprintf(part, sizeof(part), " %s+0x%llx", file != nullptr ? file + 1 : name,
+                 (unsigned long long)(value - reinterpret_cast<uintptr_t>(module)));
+        strncat_s(line, part, _TRUNCATE);
+        found++;
+    }
+    Log("%s\n", line);
+}
+
 LONG CALLBACK LogFaults(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW
@@ -1437,6 +1596,62 @@ LONG CALLBACK LogFaults(EXCEPTION_POINTERS* info) {
         (unsigned long long)(static_cast<uint8_t*>(address) - reinterpret_cast<uint8_t*>(module)),
         (unsigned long long)(info->ExceptionRecord->NumberParameters >= 2 ? info->ExceptionRecord->ExceptionInformation[1] : 0),
         GetCurrentThreadId());
+    // ALVR_FOVEATION_FAULT_STACK=1: the registers and many more callers, for a fault in a game's own code.
+    static const bool fullStack = [] {
+        char value[8] = {};
+        return GetEnvironmentVariableA("ALVR_FOVEATION_FAULT_STACK", value, sizeof(value)) > 0 && value[0] == '1';
+    }();
+    if (info->ContextRecord != nullptr && fullStack) {
+#ifdef _WIN64
+        const CONTEXT& c = *info->ContextRecord;
+        Log("Fault registers: rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx rsp %llx r8 %llx r9 %llx r10 %llx r11 %llx "
+            "r12 %llx r13 %llx r14 %llx r15 %llx\n",
+            c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+        // The bytes at the fault (the code is decrypted by now).
+        uint8_t bytes[32] = {};
+        if (ReadProcessMemory(GetCurrentProcess(), static_cast<uint8_t*>(address) - 16, bytes, sizeof(bytes), nullptr)) {
+            char hex[128] = "Fault code bytes (-16..+16):";
+            for (uint8_t b : bytes) {
+                char part[4];
+                snprintf(part, sizeof(part), " %02x", b);
+                strncat_s(hex, part, _TRUNCATE);
+            }
+            Log("%s\n", hex);
+        }
+#endif
+        LogStackCallers(info->ContextRecord, 1024, 24);
+#ifdef _WIN64
+        // Text the stack points to (a game's own fatal error puts its message there).
+        const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(info->ContextRecord->Rsp);
+        int strings = 0;
+        for (int i = 0; i < 512 && strings < 16; i++) {
+            uintptr_t value = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), stack + i, &value, sizeof(value), nullptr) || value < 0x10000) {
+                continue;
+            }
+            char text[240] = {};
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(value), text, sizeof(text) - 1, &got) || got < 8) {
+                continue;
+            }
+            int n = 0;
+            while (n < int(sizeof(text)) - 1 && text[n] != 0 && (text[n] == '\n' || text[n] == '\t' || (text[n] >= 0x20 && text[n] < 0x7f))) {
+                n++;
+            }
+            if (n >= 8 && text[n] == 0) {
+                for (int k = 0; k < n; k++) {
+                    if (text[k] == '\n' || text[k] == '\t') {
+                        text[k] = ' ';
+                    }
+                }
+                Log("Fault: stack [%d] -> \"%s\"\n", i, text);
+                strings++;
+            }
+        }
+#endif
+    } else if (module == nullptr && info->ContextRecord != nullptr) {
+        LogStackCallers(info->ContextRecord);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1465,6 +1680,85 @@ bool fov::ExcludedProcess() {
         return false;
     }();
     return excluded;
+}
+
+namespace {
+
+// The game's entry in the block's upscaling lists, else the one for games without a profile: its
+// render scale and MIP bias (a copy taken between two equal even sequence numbers, as ReadShared).
+// False when the driver's block cannot be read.
+bool UpscalingEntry(float& scale, float& mipBias) {
+    if (!DriverPresent() || ExcludedProcess()) {
+        return false;
+    }
+    static const std::string exeName = [] {
+        wchar_t exe[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            return std::string();
+        }
+        std::wstring name(exe, n);
+        name = name.substr(name.find_last_of(L"\\/") + 1);
+        char narrow[MAX_PATH] = {};
+        WideCharToMultiByte(CP_UTF8, 0, name.c_str(), -1, narrow, MAX_PATH, nullptr, nullptr);
+        for (char* c = narrow; *c != 0; c++) {
+            *c = char(tolower((unsigned char)*c));
+        }
+        return std::string(narrow);
+    }();
+    for (int attempt = 0; attempt < 100; attempt++) {
+        const uint32_t before = g_shared->sequence;
+        if ((before & 1) != 0 || g_shared->magic != ALVR_FOVEATION_MAGIC || g_shared->version != ALVR_FOVEATION_VERSION) {
+            Sleep(0);
+            continue;
+        }
+        MemoryBarrier();
+        float foundScale = g_shared->defaultRenderScale, foundBias = g_shared->defaultMipBias;
+        for (int i = 0; i < ALVR_FOVEATION_SCALED; i++) {
+            if (g_shared->scaledExe[i][0] != 0 && strncmp(g_shared->scaledExe[i], exeName.c_str(), sizeof(g_shared->scaledExe[i])) == 0) {
+                foundScale = g_shared->scaledRenderScale[i];
+                foundBias = g_shared->scaledMipBias[i];
+                break;
+            }
+        }
+        MemoryBarrier();
+        if (g_shared->sequence == before) {
+            scale = foundScale;
+            mipBias = foundBias;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+float fov::MipBias() {
+    float scale = 1.f, bias = 0.f;
+    if (!UpscalingEntry(scale, bias) || !(bias < 0.f && bias > -4.f)) {
+        return 0.f;
+    }
+    return bias;
+}
+
+void fov::ScaleRenderSize(uint32_t& width, uint32_t& height, const char* api) {
+    float scale = 1.f, bias = 0.f;
+    if (width == 0 || height == 0 || !UpscalingEntry(scale, bias)) {
+        return;
+    }
+    if (!(scale > 0.f && scale < 1.f)) {
+        return;
+    }
+    const uint32_t oldWidth = width, oldHeight = height;
+    // Even sizes, as vrperfkit (some runtimes and resolve passes prefer them).
+    width = (std::max)(2u, (uint32_t(std::lround(width * scale)) + 1) & ~1u);
+    height = (std::max)(2u, (uint32_t(std::lround(height * scale)) + 1) & ~1u);
+    static std::set<std::string> logged;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (logged.size() < 8 && logged.insert(std::string(api) + std::to_string(oldWidth)).second) {
+        Log("Upscaling: %s %ux%u -> %ux%u for the game (render scale %.2f), scaled back up by the driver\n", api, oldWidth,
+            oldHeight, width, height, scale);
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {

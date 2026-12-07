@@ -1,5 +1,20 @@
 #include "FrameRender.h"
 #include "GameFoveation.h"
+#ifdef ALVR_PYROWAVE
+#include "PyroWaveMotion.h"
+#endif
+#include "upscale/FsrConstants.h"
+#include "upscale/shader_fsr_easu.h"
+#include "upscale/shader_fsr_rcas.h"
+#include "upscale/CasConstants.h"
+#include "upscale/shader_cas_sharpen.h"
+#include "upscale/shader_cas_upscale.h"
+#include "upscale/shader_nis_sharpen.h"
+#include "upscale/shader_nis_upscale.h"
+#include "upscale/nis/NIS_Config.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include "alvr_server/FoveatedRenderingShared.h"
 #include "alvr_server/Logger.h"
 #include "alvr_server/Settings.h"
@@ -705,6 +720,19 @@ bool FrameRender::RenderFrame(
             }
         }
 
+        // The game's layer, rendered smaller for upscaling: scaled up to the eyes' size first. The
+        // color handling above stays as for the game's texture: the upscaled values are the ones
+        // its view returns.
+        if (i == 0 && recenterLayer != 0) {
+            UpscaleEyes(textures, bound, pShaderResourceView);
+#ifdef ALVR_PYROWAVE
+            // For the game's own motion vectors: which part of its texture each eye is.
+            const float layerBounds[2][4] = { { bound[0].uMin, bound[0].vMin, bound[0].uMax, bound[0].vMax },
+                                              { bound[1].uMin, bound[1].vMin, bound[1].uMax, bound[1].vMax } };
+            PyroWaveMotion::SetLayerBounds(layerBounds, srcDesc.Width, srcDesc.Height);
+#endif
+        }
+
         //
         // Update uv-coordinates in vertex buffer according to bounds.
         //
@@ -917,6 +945,7 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 )";
 // The brightness the zone at this pixel keeps (the left eye's grid in the left half of the
 // texture, the right eye's in the right half), as alpha: the blend multiplies the frame by it.
+// 0 marks the hidden edges (not rendered at all): magenta there, not to be taken for a dark zone.
 const char kPreviewPs[] = R"(
 Texture2D<float> keep : register(t0);
 SamplerState pointClamp : register(s0);
@@ -927,7 +956,8 @@ cbuffer PreviewParams : register(b0) {
 };
 float4 main(float4 pos : SV_Position) : SV_Target {
     const float2 uv = saturate((pos.xy - viewport.xy) / viewport.zw);
-    return float4(0, 0, 0, keep.SampleLevel(pointClamp, float2((eye + uv.x) * 0.5, uv.y), 0));
+    const float k = keep.SampleLevel(pointClamp, float2((eye + uv.x) * 0.5, uv.y), 0);
+    return k < 0.5 / 255.0 ? float4(1, 0, 1, 0) : float4(0, 0, 0, k);
 }
 )";
 struct PreviewParams {
@@ -973,10 +1003,11 @@ bool FrameRender::CreateFoveationPreview() {
     bd.ByteWidth = sizeof(PreviewParams);
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    // The frame times the zone's alpha; the frame's alpha stays.
+    // The frame times the zone's alpha, plus the color where alpha is 0 (the hidden edges); the
+    // frame's alpha stays.
     D3D11_BLEND_DESC blend = {};
     blend.RenderTarget[0].BlendEnable = TRUE;
-    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_SRC_ALPHA;
     blend.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_ALPHA;
     blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
@@ -1014,10 +1045,25 @@ void FrameRender::DrawFoveationPreview() {
             for (int x = 0; x < ALVR_FOVEATION_GRID; x++) {
                 const uint8_t r = rates[eye][y][x];
                 const int pixels = AlvrFoveationRateX(r) * AlvrFoveationRateY(r);
-                keep[y][eye * ALVR_FOVEATION_GRID + x] = pixels <= 1 ? 255 : pixels <= 2 ? 180 : pixels <= 4 ? 115 : pixels <= 8 ? 75 : 45;
+                // 0 (magenta): not rendered at all (the edges the lenses do not show).
+                keep[y][eye * ALVR_FOVEATION_GRID + x] = r == ALVR_RATE_CULL ? 0
+                    : pixels <= 1 ? 255 : pixels <= 2 ? 180 : pixels <= 4 ? 115 : pixels <= 8 ? 75 : 45;
             }
         }
     }
+    // Once per preview: how much of the left eye shows as hidden.
+    static ULONGLONG lastLog = 0;
+    if (GetTickCount64() - lastLog > 3000) {
+        int hidden = 0;
+        for (int y = 0; y < ALVR_FOVEATION_GRID; y++) {
+            for (int x = 0; x < ALVR_FOVEATION_GRID; x++) {
+                hidden += rates[0][y][x] == ALVR_RATE_CULL;
+            }
+        }
+        Info("Zone preview: %.0f %% of the left eye marked as hidden (magenta)\n",
+             100.0 * hidden / (ALVR_FOVEATION_GRID * ALVR_FOVEATION_GRID));
+    }
+    lastLog = GetTickCount64();
     ID3D11DeviceContext* context = m_pD3DRender->GetContext();
     context->UpdateSubresource(m_previewTexture.Get(), 0, nullptr, keep, sizeof(keep[0]), 0);
 
@@ -1066,4 +1112,262 @@ void FrameRender::DrawFoveationPreview() {
     context->PSSetShaderResources(0, 1, oldView.GetAddressOf());
     context->PSSetSamplers(0, 1, oldSampler.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, oldParams.GetAddressOf());
+}
+
+// --- Upscaling: the game's eyes, rendered smaller, scaled up to the frame's eyes ---
+
+namespace {
+// The shaders' constants (cbuffer b0 of each): the method's own, the eye's projection centre in its
+// output pixels, and the squared radius of the area the method covers (bilinear, or a copy, beyond).
+struct EasuParams {
+    uint32_t con[16];
+    uint32_t centre[2];
+    uint32_t squaredRadius;
+    uint32_t pad;
+};
+struct RcasParams {
+    uint32_t con[4];
+    uint32_t centre[2];
+    uint32_t squaredRadius;
+    uint32_t debugMode;
+    int32_t loadShift[2]; // from the output position to the one read (fsr_rcas.hlsl)
+    uint32_t pad[2];
+};
+// As cas/cas.hlsl's.
+struct CasParams {
+    uint32_t const0[4];
+    uint32_t const1[4];
+    uint32_t inputOffset[2];
+    uint32_t outputOffset[2];
+    uint32_t inputTextureSize[2];
+    uint32_t outputTextureSize[2];
+    uint32_t centre[2];
+    uint32_t squaredRadius;
+    uint32_t debugMode;
+};
+// NIS's NISConfig, the largest.
+constexpr UINT kUpscaleParamsSize = 256;
+static_assert(sizeof(NISConfig) <= kUpscaleParamsSize && sizeof(EasuParams) <= kUpscaleParamsSize, "the constant buffer holds every method's");
+
+const char* UpscaleMethodName(int method) {
+    return method == GameFoveation::UpscaleNis ? "NIS" : method == GameFoveation::UpscaleCas ? "CAS" : "FSR";
+}
+} // namespace
+
+bool FrameRender::CreateUpscaler() {
+    ID3D11Device* device = m_pD3DRender->GetDevice();
+    if (FAILED(device->CreateComputeShader(g_FsrEasuShader, sizeof(g_FsrEasuShader), nullptr, &m_easuCs))
+        || FAILED(device->CreateComputeShader(g_FsrRcasShader, sizeof(g_FsrRcasShader), nullptr, &m_rcasCs))
+        || FAILED(device->CreateComputeShader(g_NisUpscaleShader, sizeof(g_NisUpscaleShader), nullptr, &m_nisUpscaleCs))
+        || FAILED(device->CreateComputeShader(g_NisSharpenShader, sizeof(g_NisSharpenShader), nullptr, &m_nisSharpenCs))
+        || FAILED(device->CreateComputeShader(g_CasUpscaleShader, sizeof(g_CasUpscaleShader), nullptr, &m_casUpscaleCs))
+        || FAILED(device->CreateComputeShader(g_CasSharpenShader, sizeof(g_CasSharpenShader), nullptr, &m_casSharpenCs))) {
+        return false;
+    }
+    // NIS's coefficients: per phase (row) kFilterSize floats, as four-float texels.
+    D3D11_TEXTURE2D_DESC cd = {};
+    cd.Width = kFilterSize / 4;
+    cd.Height = kPhaseCount;
+    cd.MipLevels = 1;
+    cd.ArraySize = 1;
+    cd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    cd.SampleDesc.Count = 1;
+    cd.Usage = D3D11_USAGE_IMMUTABLE;
+    cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const float* coefficients[2] = { &coef_scale[0][0], &coef_usm[0][0] };
+    for (int k = 0; k < 2; k++) {
+        D3D11_SUBRESOURCE_DATA data = {};
+        data.pSysMem = coefficients[k];
+        data.SysMemPitch = UINT(kFilterSize * sizeof(float));
+        if (FAILED(device->CreateTexture2D(&cd, &data, &m_nisCoef[k]))
+            || FAILED(device->CreateShaderResourceView(m_nisCoef[k].Get(), nullptr, &m_nisCoefView[k]))) {
+            return false;
+        }
+    }
+    // Both eyes side by side, as the frame. Float: what the game's view returns (linear for an
+    // sRGB texture, as stored otherwise), so the color handling stays the game texture's.
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = Settings::Instance().m_renderWidth;
+    td.Height = Settings::Instance().m_renderHeight;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    for (int k = 0; k < 2; k++) {
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &m_upscaled[k]))
+            || FAILED(device->CreateShaderResourceView(m_upscaled[k].Get(), nullptr, &m_upscaledView[k]))
+            || FAILED(device->CreateUnorderedAccessView(m_upscaled[k].Get(), nullptr, &m_upscaledUav[k]))) {
+            return false;
+        }
+    }
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = kUpscaleParamsSize;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    return SUCCEEDED(device->CreateBuffer(&bd, nullptr, &m_upscaleParams))
+        && SUCCEEDED(device->CreateSamplerState(&sd, &m_upscaleSampler));
+}
+
+bool FrameRender::UpscaleEyes(ID3D11Texture2D* textures[2], vr::VRTextureBounds_t bound[2],
+                              ComPtr<ID3D11ShaderResourceView> views[2]) {
+    const GameFoveation::Upscaling upscaling = GameFoveation::CurrentUpscaling();
+    if (!upscaling.enabled || m_upscaleFailed) {
+        return false;
+    }
+    const float outWidth = m_viewportL.Width, outHeight = m_viewportL.Height;
+    // The rectangle of each eye in its texture. Flipped bounds (OpenGL) are left to the plain
+    // path, and so are eyes larger than the frame's. Eyes of the frame's size are sharpened alone.
+    float inX[2], inY[2], inWidth[2], inHeight[2], texWidth[2], texHeight[2];
+    bool sharpenOnly[2];
+    for (int eye = 0; eye < 2; eye++) {
+        D3D11_TEXTURE2D_DESC td;
+        textures[eye]->GetDesc(&td);
+        const auto& b = bound[eye];
+        if (b.uMax <= b.uMin || b.vMax <= b.vMin) {
+            return false;
+        }
+        texWidth[eye] = float(td.Width);
+        texHeight[eye] = float(td.Height);
+        inX[eye] = std::round(b.uMin * td.Width);
+        inY[eye] = std::round(b.vMin * td.Height);
+        inWidth[eye] = std::round((b.uMax - b.uMin) * td.Width);
+        inHeight[eye] = std::round((b.vMax - b.vMin) * td.Height);
+        if (inWidth[eye] > outWidth + 0.5f || inHeight[eye] > outHeight + 0.5f || inWidth[eye] < 0.5f * outWidth
+            || inHeight[eye] < 0.5f * outHeight) {
+            return false; // supersampled, or below what the methods scale up (half per axis)
+        }
+        sharpenOnly[eye] = inWidth[eye] > outWidth - 0.5f && inHeight[eye] > outHeight - 0.5f;
+        if (sharpenOnly[eye] && upscaling.sharpness <= 0.f) {
+            return false; // the game's own size, and nothing to sharpen
+        }
+    }
+    if (!m_easuCs && !CreateUpscaler()) {
+        m_upscaleFailed = true;
+        Info("Upscaling: not available (resources)\n");
+        return false;
+    }
+    const int method = upscaling.method;
+    if (m_upscaleLogged++ % (90 * 60) == 0) {
+        if (sharpenOnly[0]) {
+            Info("Upscaling: the game's eyes come at the frame's size (%.0fx%.0f), sharpened with %s only, sharpness %.2f, radius %.2f\n",
+                 inWidth[0], inHeight[0], UpscaleMethodName(method), upscaling.sharpness, upscaling.radius);
+        } else {
+            Info("Upscaling the game's eyes %.0fx%.0f -> %.0fx%.0f with %s, sharpness %.2f, radius %.2f\n", inWidth[0], inHeight[0], outWidth,
+                 outHeight, UpscaleMethodName(method), upscaling.sharpness, upscaling.radius);
+        }
+    }
+
+    ID3D11DeviceContext* context = m_pD3DRender->GetContext();
+    auto setParams = [&](const void* params, size_t size) {
+        uint8_t buffer[kUpscaleParamsSize] = {};
+        std::memcpy(buffer, params, (std::min)(size, size_t(kUpscaleParamsSize)));
+        context->UpdateSubresource(m_upscaleParams.Get(), 0, nullptr, buffer, 0, 0);
+    };
+    const float radius = 0.5f * upscaling.radius * outHeight;
+    const uint32_t squaredRadius = uint32_t((std::min)(radius * radius, 4.0e9f));
+    const UINT outW = UINT(outWidth), outH = UINT(outHeight);
+    const UINT groupsX = (outW + 15) / 16, groupsY = (outH + 15) / 16;
+    ID3D11ShaderResourceView* noViews[3] = {};
+    ID3D11UnorderedAccessView* noUav = nullptr;
+    context->CSSetSamplers(0, 1, m_upscaleSampler.GetAddressOf());
+    context->CSSetConstantBuffers(0, 1, m_upscaleParams.GetAddressOf());
+    for (int eye = 0; eye < 2; eye++) {
+        // The eye's projection centre in its output pixels: the method's circle sits around it.
+        const auto& proj = m_viewProj[eye];
+        const float cu = -proj.vTopLeft.v[0] / (proj.vBottomRight.v[0] - proj.vTopLeft.v[0]);
+        const float cv = -proj.vTopLeft.v[1] / (proj.vBottomRight.v[1] - proj.vTopLeft.v[1]);
+        const uint32_t centre[2] = { uint32_t((std::clamp)(cu, 0.f, 1.f) * outWidth),
+                                     uint32_t((std::clamp)(cv, 0.f, 1.f) * outHeight) };
+        // Where the eye goes in the side-by-side textures.
+        const uint32_t outX = eye * outW;
+
+        if (method == GameFoveation::UpscaleNis) {
+            NISConfig nis = {};
+            if (!NVScalerUpdateConfig(nis, upscaling.sharpness, uint32_t(inX[eye]), uint32_t(inY[eye]), uint32_t(inWidth[eye]),
+                                      uint32_t(inHeight[eye]), uint32_t(texWidth[eye]), uint32_t(texHeight[eye]), outX, 0, outW, outH,
+                                      2 * outW, outH)) {
+                return false;
+            }
+            nis.projCentre[0] = centre[0];
+            nis.projCentre[1] = centre[1];
+            nis.squaredRadius = squaredRadius;
+            setParams(&nis, sizeof(nis));
+            ID3D11ShaderResourceView* in[3] = { views[eye].Get(), m_nisCoefView[0].Get(), m_nisCoefView[1].Get() };
+            context->CSSetShaderResources(0, sharpenOnly[eye] ? 1 : 3, in);
+            context->CSSetUnorderedAccessViews(0, 1, m_upscaledUav[1].GetAddressOf(), nullptr);
+            context->CSSetShader(sharpenOnly[eye] ? m_nisSharpenCs.Get() : m_nisUpscaleCs.Get(), nullptr, 0);
+            // NIS's blocks: 32x24 pixels upscaling, 32x32 sharpening (nis_*.hlsl).
+            context->Dispatch((outW + 31) / 32, sharpenOnly[eye] ? (outH + 31) / 32 : (outH + 23) / 24, 1);
+        } else if (method == GameFoveation::UpscaleCas) {
+            CasParams cas = {};
+            AlvrCasConstants(cas.const0, cas.const1, upscaling.sharpness, inWidth[eye], inHeight[eye], outWidth, outHeight);
+            cas.inputOffset[0] = uint32_t(inX[eye]);
+            cas.inputOffset[1] = uint32_t(inY[eye]);
+            cas.outputOffset[0] = outX;
+            cas.inputTextureSize[0] = uint32_t(texWidth[eye]);
+            cas.inputTextureSize[1] = uint32_t(texHeight[eye]);
+            cas.outputTextureSize[0] = 2 * outW;
+            cas.outputTextureSize[1] = outH;
+            cas.centre[0] = centre[0];
+            cas.centre[1] = centre[1];
+            cas.squaredRadius = squaredRadius;
+            setParams(&cas, sizeof(cas));
+            context->CSSetShaderResources(0, 1, views[eye].GetAddressOf());
+            context->CSSetUnorderedAccessViews(0, 1, m_upscaledUav[1].GetAddressOf(), nullptr);
+            context->CSSetShader(sharpenOnly[eye] ? m_casSharpenCs.Get() : m_casUpscaleCs.Get(), nullptr, 0);
+            context->Dispatch(groupsX, groupsY, 1);
+        } else {
+            // FSR: EASU, then RCAS on its result; RCAS alone on the game's eye of the frame's size.
+            if (!sharpenOnly[eye]) {
+                EasuParams easu = {};
+                AlvrFsrEasuConstants(easu.con, inX[eye], inY[eye], inWidth[eye], inHeight[eye], texWidth[eye], texHeight[eye],
+                                     outWidth, outHeight);
+                easu.con[14] = outX;
+                easu.con[15] = 0;
+                easu.centre[0] = centre[0];
+                easu.centre[1] = centre[1];
+                easu.squaredRadius = squaredRadius;
+                setParams(&easu, sizeof(easu));
+                context->CSSetShaderResources(0, 1, views[eye].GetAddressOf());
+                context->CSSetUnorderedAccessViews(0, 1, m_upscaledUav[0].GetAddressOf(), nullptr);
+                context->CSSetShader(m_easuCs.Get(), nullptr, 0);
+                context->Dispatch(groupsX, groupsY, 1);
+                context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+            }
+            RcasParams rcas = {};
+            AlvrFsrRcasConstants(rcas.con, upscaling.sharpness);
+            rcas.con[2] = outX;
+            rcas.con[3] = 0;
+            rcas.centre[0] = centre[0];
+            rcas.centre[1] = centre[1];
+            rcas.squaredRadius = squaredRadius;
+            if (sharpenOnly[eye]) {
+                rcas.loadShift[0] = int32_t(inX[eye]) - int32_t(outX);
+                rcas.loadShift[1] = int32_t(inY[eye]);
+            }
+            setParams(&rcas, sizeof(rcas));
+            context->CSSetShaderResources(0, 1, sharpenOnly[eye] ? views[eye].GetAddressOf() : m_upscaledView[0].GetAddressOf());
+            context->CSSetUnorderedAccessViews(0, 1, m_upscaledUav[1].GetAddressOf(), nullptr);
+            context->CSSetShader(m_rcasCs.Get(), nullptr, 0);
+            context->Dispatch(groupsX, groupsY, 1);
+        }
+        context->CSSetShaderResources(0, 3, noViews);
+        context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+    }
+    context->CSSetShader(nullptr, nullptr, 0);
+
+    for (int eye = 0; eye < 2; eye++) {
+        views[eye] = m_upscaledView[1];
+        bound[eye].uMin = eye * 0.5f;
+        bound[eye].uMax = eye * 0.5f + 0.5f;
+        bound[eye].vMin = 0.f;
+        bound[eye].vMax = 1.f;
+    }
+    return true;
 }

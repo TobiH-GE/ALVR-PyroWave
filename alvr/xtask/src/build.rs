@@ -116,12 +116,50 @@ pub fn build_streamer(
         None
     };
 
-    sh.remove_path(afs::streamer_build_dir()).ok();
+    // With --keep-config the build keeps everything in the streamer folder it does not make itself
+    // (bin, the dashboard, the driver manifest): ALVR Home's settings and lists, the foveation
+    // profiles, OpenComposite's swap state (needed to put games' own openvr_api.dll back), the
+    // OpenXR runtime, logs. Moved aside and back, as the folder is removed below. A kept folder
+    // left by a build that broke off is not touched: the build stops instead.
+    let streamer_dir = afs::streamer_build_dir();
+    let kept_dir = streamer_dir.with_extension("kept");
+    let built = ["bin", afs::dashboard_fname(), "driver.vrdrivermanifest", "session.json"];
+    let mut kept = vec![];
+    if keep_config {
+        if kept_dir.exists() {
+            panic!(
+                "{} is left from an earlier build: put its files back into {} first",
+                kept_dir.display(),
+                streamer_dir.display()
+            );
+        }
+        fs::create_dir_all(&kept_dir).unwrap();
+        for entry in fs::read_dir(&streamer_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if built.iter().any(|b| name == *b) {
+                continue;
+            }
+            match fs::rename(entry.path(), kept_dir.join(&name)) {
+                Ok(()) => kept.push(name),
+                Err(e) => println!("Warning: {} could not be kept aside ({e})", name.to_string_lossy()),
+            }
+        }
+    }
+
+    sh.remove_path(&streamer_dir).ok();
     sh.create_dir(build_layout.openvr_driver_lib_dir()).unwrap();
     sh.create_dir(&build_layout.executables_dir).unwrap();
 
     if let Some(config) = maybe_config {
         fs::write(build_layout.session(), config).ok();
+    }
+    for name in kept {
+        if let Err(e) = fs::rename(kept_dir.join(&name), streamer_dir.join(&name)) {
+            println!("Warning: {} stays in {} ({e})", name.to_string_lossy(), kept_dir.display());
+        }
+    }
+    if keep_config {
+        fs::remove_dir(&kept_dir).ok(); // only when empty
     }
 
     if let Some(root) = root {
@@ -211,6 +249,12 @@ pub fn build_streamer(
             .is_err()
         {
             println!("Warning: alvr_foveation.dll was not built (foveated rendering in the game)");
+        }
+
+        // ALVR-Host (server_openvr/host): runs the driver without SteamVR. Optional as well.
+        let host_build = afs::crate_dir("server_openvr").join("host/build.bat");
+        if cmd!(sh, "cmd /c {host_build} {driver_lib_dir}").run().is_err() {
+            println!("Warning: alvr_host.exe was not built (ALVR without SteamVR)");
         }
 
         // Bring along the c++ runtime

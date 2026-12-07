@@ -124,6 +124,27 @@ private:
     bool CreateFoveationPreview();
     void DrawFoveationPreview();
 
+    // Upscaling of the game's eyes when they come smaller than the eyes of the frame (game
+    // profile "Upscaling"), both eyes side by side as in the frame, into m_upscaled[1]:
+    // FSR 1 (EASU into m_upscaled[0], then RCAS), NIS or CAS (one pass each). Eyes of the frame's
+    // size are only sharpened (RCAS, NIS or CAS alone). Made at the first use.
+    ComPtr<ID3D11ComputeShader> m_easuCs, m_rcasCs, m_nisUpscaleCs, m_nisSharpenCs, m_casUpscaleCs, m_casSharpenCs;
+    // NIS's filter coefficients (scaler, unsharp mask).
+    ComPtr<ID3D11Texture2D> m_nisCoef[2];
+    ComPtr<ID3D11ShaderResourceView> m_nisCoefView[2];
+    ComPtr<ID3D11Texture2D> m_upscaled[2];
+    ComPtr<ID3D11ShaderResourceView> m_upscaledView[2];
+    ComPtr<ID3D11UnorderedAccessView> m_upscaledUav[2];
+    // 256 bytes, the largest of the shaders' constants (NIS's).
+    ComPtr<ID3D11Buffer> m_upscaleParams;
+    ComPtr<ID3D11SamplerState> m_upscaleSampler;
+    bool m_upscaleFailed = false;
+    uint64_t m_upscaleLogged = 0;
+    bool CreateUpscaler();
+    // Replaces the eyes' views and bounds with the upscaled ones; false when nothing is upscaled.
+    bool UpscaleEyes(ID3D11Texture2D* textures[2], vr::VRTextureBounds_t bound[2],
+                     ComPtr<ID3D11ShaderResourceView> views[2]);
+
     static bool SetGpuPriority(ID3D11Device* device) {
         typedef enum _D3DKMT_SCHEDULINGPRIORITYCLASS {
             D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,

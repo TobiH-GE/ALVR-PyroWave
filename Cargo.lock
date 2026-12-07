@@ -296,7 +296,9 @@ dependencies = [
  "eframe",
  "env_logger",
  "ico",
+ "jpeg-decoder",
  "nvml-wrapper",
+ "png",
  "rand 0.9.0",
  "serde",
  "serde_json",
@@ -306,6 +308,7 @@ dependencies = [
  "tungstenite 0.26.2",
  "ureq",
  "wgpu",
+ "windows 0.60.0",
  "winres",
 ]
 
@@ -3105,6 +3108,9 @@ name = "jpeg-decoder"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5d4a7da358eff58addd2877a45865158f0d78c911d43a5784ceb7bbf52833b0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "js-sys"

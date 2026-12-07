@@ -107,7 +107,12 @@ struct MotionHeader {
     uint16_t cell_pixels; // picture pixels per cell, in both directions
     uint16_t first_row;
     uint16_t row_count;
-    uint16_t reserved[3];
+    // Motion choices only (0 with the vectors): the in-between the choice was made for, as its
+    // distance from the newer frame in 1/256 of the frame interval. 0: the middle, the only one
+    // of a frame (as before this field). Frame generation 3x sends two choices per frame, 171
+    // (two thirds back, the first in-between shown) and 85.
+    uint16_t between;
+    uint16_t reserved[2];
 };
 static const uint32_t MotionMagic = 0x564d5750; // "PWMV"
 static const uint32_t MotionVersion = 2;

@@ -161,6 +161,13 @@ impl<H> StreamSender<H> {
         self.flush_staging()
     }
 
+    /// The buffers of the last `count` packets sent, back to the caller (buffer_in_place's, to
+    /// return to where they came from; the sender keeps them for get_buffer otherwise).
+    pub fn take_used_buffers(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let keep = self.used_buffers.len().saturating_sub(count);
+        self.used_buffers.split_off(keep)
+    }
+
     fn flush_staging(&mut self) -> Result<()> {
         if self.staged_lengths.is_empty() {
             return Ok(());
@@ -248,6 +255,35 @@ impl<H: Serialize> StreamSender<H> {
             inner: buffer,
             hidden_offset,
             length: 0,
+            _phantom: PhantomData,
+        })
+    }
+
+    /// A buffer around `inner`, whose first `headroom` bytes were left free for the shard prefix
+    /// and the header (written here): the payload behind them is sent as it is, without the copy
+    /// get_buffer needs. Gives `inner` back when the room does not fit the header.
+    pub fn buffer_in_place(
+        &mut self,
+        header: &H,
+        mut inner: Vec<u8>,
+        headroom: usize,
+    ) -> std::result::Result<Buffer<H>, Vec<u8>> {
+        let Ok(header_size) = bincode::serialized_size(header) else {
+            return Err(inner);
+        };
+        let hidden_offset = SHARD_PREFIX_SIZE + header_size as usize;
+        if hidden_offset != headroom
+            || inner.len() < headroom
+            || bincode::serialize_into(&mut inner[SHARD_PREFIX_SIZE..hidden_offset], header)
+                .is_err()
+        {
+            return Err(inner);
+        }
+        let length = inner.len() - headroom;
+        Ok(Buffer {
+            inner,
+            hidden_offset,
+            length,
             _phantom: PhantomData,
         })
     }
@@ -629,6 +665,51 @@ impl StreamSocket {
             }
             return alvr_common::try_again();
         };
+
+        // A whole packet in one datagram (every PyroWave packet, ~180,000 a second): straight to
+        // the queue. The bookkeeping of packets in pieces below allocated a set of shard indices
+        // and went through the map of packets in progress for each of them.
+        if datagram && shard_recv_state_mut.shards_count == 1 {
+            let buffer = components.used_buffer_receiver.try_recv().ok().or_else(|| {
+                // As below: a packet in progress that will not complete gives its buffer.
+                let idx = *components.in_progress_packets.iter().next()?.0;
+                Some(components.in_progress_packets.remove(&idx).unwrap().buffer)
+            });
+            if let Some(mut buffer) = buffer {
+                let len = shard_recv_state_mut.shard_length;
+                if buffer.len() < len {
+                    buffer.resize(len, 0);
+                }
+                // The prefix is not needed (ReceiverData::get starts after it).
+                buffer[SHARD_PREFIX_SIZE..len]
+                    .copy_from_slice(&self.datagram_scratch[SHARD_PREFIX_SIZE..len]);
+                components
+                    .packet_queue
+                    .send(ReconstructedPacket {
+                        index: shard_recv_state_mut.packet_index,
+                        buffer,
+                        size: len,
+                    })
+                    .ok();
+                // Packets in pieces older than this one will not complete any more.
+                if !components.in_progress_packets.is_empty() {
+                    let index = shard_recv_state_mut.packet_index;
+                    let stale = components
+                        .in_progress_packets
+                        .keys()
+                        .filter(|idx| wrapping_cmp(**idx, index) == Ordering::Less)
+                        .copied()
+                        .collect::<Vec<_>>();
+                    for idx in stale {
+                        let packet = components.in_progress_packets.remove(&idx).unwrap();
+                        components.used_buffer_sender.send(packet.buffer).ok();
+                    }
+                }
+            }
+            // Without a free buffer the packet is dropped, as below (the stream's thread is behind).
+            self.shard_recv_state = None;
+            return Ok(());
+        }
 
         let in_progress_packet = if shard_recv_state_mut.should_discard {
             &mut components.discarded_shards_sink

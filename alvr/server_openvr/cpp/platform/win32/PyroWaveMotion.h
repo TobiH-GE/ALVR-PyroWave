@@ -78,6 +78,9 @@ public:
     // down, all positive) as the headset sent them.
     static void SetPoseHistory(std::shared_ptr<PoseHistory> poseHistory);
     static void SetViewTangents(const float left[4], const float right[4]);
+    // The game's layer as SteamVR hands it over: per eye uMin, vMin, uMax, vMax in its texture,
+    // and the texture's size (for the game's own motion vectors, ApplyGameVectors).
+    static void SetLayerBounds(const float bounds[2][4], uint32_t width, uint32_t height);
 
 private:
     void Release();
@@ -154,6 +157,72 @@ private:
     bool m_bidirectional = false;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_backward;
     NvOFGPUBufferHandle m_backwardHandle = nullptr;
+    // Setting "take head rotation out first": the optical flow compares the frame with the one
+    // before moved by the head rotation between them (m_warped, from the rotation field of the
+    // motion choice) and finds what is left; the rotation is added to the cells again.
+    bool m_compensate = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_warped;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_warpedUav;
+    NvOFGPUBufferHandle m_warpedHandle = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_warpCs;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_addRotationCs;
+    // Setting "cells follow their surroundings' surface" (kSurroundings, after the pattern check):
+    // the scene motion of each cell's surroundings (m_fit, also what the motion choice's setting
+    // "text with an unsure vector stays rigid" compares the field with).
+    bool m_fitPass = false;       // the pass runs
+    bool m_surroundings = false;  // and replaces vectors
+    bool m_rigidUnsure = false;   // the motion choice reads m_fit
+    bool m_fitValid = false;      // m_fit is of the pending frame
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_surroundingsCs;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_surroundingsParams;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_fit;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_fitSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_fitUav;
+    // Setting "from the game when available": the game's own motion vectors (alvr_foveation.dll,
+    // GameMotionShared.h), mapped into the stream frame and sent where they agree with the flow.
+    bool ApplyGameVectors();
+    // On the file alvr_game_vectors_dump in the temp directory: everything about this frame's
+    // game vectors to alvr_game_vectors_dump\ there, for finding a wrong mapping offline.
+    void DumpGameVectorsNow();
+    double m_gameNextDumpCheckMs = 0.0;
+    bool m_fromGame = false;
+    const struct AlvrGameMotionShared* m_gameShared = nullptr;
+    void* m_gameMapping = nullptr;
+    double m_gameNextOpenMs = 0.0;
+    std::vector<float> m_gameTables; // FoveationTables, empty without foveated encoding
+    // Per stream cell: the eye (-1 outside) and where its centre is in the game's render, in render
+    // pixels, for the render size it was made for.
+    std::vector<int8_t> m_gameCellEye;
+    std::vector<float> m_gameCellRender;
+    // And the game's cells around that centre: the first of the four, and the weights.
+    std::vector<uint32_t> m_gameCellIndex;
+    std::vector<float> m_gameCellWeight;
+    uint32_t m_gameRenderWidth = 0, m_gameRenderHeight = 0, m_gameCellsX = 0, m_gameCellsY = 0;
+    // The last published game frames, copied (newest first is not kept: by frame number).
+    struct GameFrame {
+        uint64_t frame = 0;
+        uint32_t cellsX = 0, cellsY = 0, cellPixels = 0, renderWidth = 0, renderHeight = 0;
+        std::vector<float> vectors;
+    };
+    std::vector<GameFrame> m_gameFrames;
+    std::vector<int16_t> m_gameCells, m_gameBest;
+    uint64_t m_gameLastUsed = 0;
+    uint64_t m_statGameUsed = 0, m_statGameNone = 0, m_statGameDisagree = 0, m_statGameCut = 0;
+    uint64_t m_statGameOffset[5] = {};
+    double m_statGameAgreeSum = 0.0, m_statGameMs = 0.0;
+    uint64_t m_statGameWaits = 0, m_statGameWaitsNewer = 0, m_statGameWaitsUsed = 0;
+    double m_statGameWaitMs = 0.0;
+    void CopyGameSlots();
+    bool ApplyGameVectorsCopied(double startMs);
+    // Setting "head rotation as hint": the rotation field as the optical flow's external hints.
+    bool m_hints = false;
+    int m_hintGrid = 0; // gray texels per hint, 0: the session was made without hints
+    int m_hintWidth = 0;
+    int m_hintHeight = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_hint;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_hintUav;
+    NvOFGPUBufferHandle m_hintHandle = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_hintCs;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_backwardStaging;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_staging;
     Microsoft::WRL::ComPtr<ID3D11Query> m_done;
@@ -232,8 +301,42 @@ private:
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_linearSampler;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_fieldTexture;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_fieldView;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_choice;
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_choiceView;
+    // The choice per block, and the one made before it (the choice with edges remembers it).
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_choice[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_choiceView[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_choiceSrv[2];
+    int m_choiceIndex = 0;        // m_choice written last
+    // Frame generation 3x with the setting "Motion choice: one per generated frame": two choices
+    // per frame, m_choice for the in-between two thirds back from the newer frame (shown first)
+    // and m_choiceB for the one a third back, each remembering its own of the frame before.
+    int m_choiceCount = 1;        // choices made per frame
+    int m_choicePendingCount = 1; // choices of the pending frame (CollectChoice)
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_choiceB[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_choiceViewB[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_choiceSrvB[2];
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_choiceStagingB;
+    // A frame with a smaller share of its vectors passing the forward-backward check is a cut
+    // (setting "cut below", halved with frame generation 3x).
+    double m_cutPassedShare = 0.30;
+    uint64_t m_choiceMadeFor = 0; // timestamp of the frame it was made for, 0: none yet
+    // The choice with edges (setting "Motion choice: compare edges", MotionChoiceShaders.h): luma
+    // and its gradients of each frame at half resolution (indexed as m_inputs), the costs of its
+    // first pass per block.
+    bool m_edgeChoice = false;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_grayHalfCs;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_packCs;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_selectEdgesCs;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> m_refineCs;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_grayHalf;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_grayHalfSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_grayHalfUav;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_packed[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_packedSrv[2];
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_packedUav[2];
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_costs;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_costsSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> m_costsUav;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_edgeParams;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_choiceStaging;
     Microsoft::WRL::ComPtr<ID3D11Query> m_choiceDone;
     bool m_choiceReady = false; // the choice resources exist
@@ -248,6 +351,14 @@ private:
     std::vector<uint8_t> m_choiceBits;
     // The encoded rows of the vectors or the choice being packed (MotionVersion 2).
     std::vector<std::vector<uint8_t>> m_rowBuffers;
+
+    // Diagnostics: the file I:\Temp\hud_rec_trigger records the next frames as luma with their
+    // poses and motion vectors to I:\Temp\hud_rec (see LumaRecordFrame).
+    struct LumaRecording;
+    std::shared_ptr<LumaRecording> m_lumaRec;
+    int m_lumaRecCheck = 0;
+    void LumaRecordFrame(uint64_t timestampNs);
+    void LumaRecordGrid(uint64_t timestampNs);
 };
 
 #endif

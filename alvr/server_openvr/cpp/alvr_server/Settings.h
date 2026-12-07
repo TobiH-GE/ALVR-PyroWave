@@ -76,6 +76,15 @@ public:
     bool m_pyroWaveHighPriorityQueue;
     bool m_pyroWaveMotionVectors = false;
     bool m_pyroWaveMotionChoice = false;
+    bool m_pyroWaveMotionChoiceEdges = false;
+    bool m_pyroWaveMotionCompensateRotation = false;
+    bool m_pyroWaveMotionRotationHints = false;
+    bool m_pyroWaveMotionSurroundings = false;
+    bool m_pyroWaveMotionFromGame = false;
+    bool m_pyroWaveMotionChoiceRigidText = false;
+    uint32_t m_pyroWaveFrameGeneration = 1; // frames the headset shows per frame rendered (setting "Frame generation")
+    bool m_pyroWaveMotionChoicePerFrame = false;
+    uint32_t m_pyroWaveMotionCutPercent = 30;
     uint32_t m_pyroWaveMotionLevel = 5; // NV_OF_PERF_LEVEL_SLOW
     bool m_pyroWaveMotionBothDirections = true;
     bool m_pyroWaveMotionQuarterResolution = false;

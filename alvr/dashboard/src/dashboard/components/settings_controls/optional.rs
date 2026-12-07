@@ -58,6 +58,10 @@ impl Control {
         }
 
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // A setting the chosen codec does not use (see section.rs).
+            if super::drawing_unused() {
+                ui.disable();
+            }
             if ui.selectable_value(set_mut, false, "Default").clicked()
                 || ui.selectable_value(set_mut, true, "Set").clicked()
             {

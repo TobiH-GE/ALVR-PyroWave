@@ -90,6 +90,13 @@ impl SettingsTab {
         }
     }
 
+    // The Games tab's "Profile": Settings -> Profiles with that game's profile.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_profile(&mut self, path: &str, name: &str) {
+        self.selected_top_tab_id = "profiles".into();
+        self.game_profiles.show_program(path, name);
+    }
+
     pub fn update_session(&mut self, session_settings: &SessionSettings) {
         let settings_json = json::to_value(session_settings).unwrap();
 
@@ -143,10 +150,40 @@ impl SettingsTab {
                                 entry.id.id.clone(),
                                 RichText::new(entry.id.display.clone()).raised().size(15.0),
                             );
+                            // The games' profiles, right after Rendering (not a part of the session).
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if entry.id.id == "rendering" {
+                                ui.selectable_value(
+                                    &mut self.selected_top_tab_id,
+                                    "profiles".into(),
+                                    RichText::new("Profiles").raised().size(15.0),
+                                );
+                            }
                         }
                     })
                 })
         });
+
+        // Rendering's switches and lens mask, for the defaults and the profiles' "global" values.
+        #[cfg(not(target_arch = "wasm32"))]
+        let globals = {
+            let rendering = self.session_settings_json.as_ref().map(|s| s["rendering"].clone()).unwrap_or_default();
+            super::RenderingGlobals {
+                foveation: rendering["foveated_rendering"].as_bool() == Some(true),
+                upscaling: rendering["upscaling"].as_bool() == Some(true),
+                lens_mask: rendering["hidden_area"]["enabled"].as_bool() == Some(true),
+                lens_radius: rendering["hidden_area"]["content"]["radius"].as_f64().unwrap_or(1.3) as f32,
+                lens_via_dll: rendering["hidden_area"]["content"]["via_dll"].as_bool() != Some(false),
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.selected_top_tab_id == "profiles" {
+            ScrollArea::new([false, true]).id_salt("profiles_scroll").show(ui, |ui| {
+                self.game_profiles.profiles_ui(ui, globals);
+            });
+            return requests;
+        }
 
         if self.selected_top_tab_id == "presets" {
             ScrollArea::new([false, true])
@@ -195,6 +232,12 @@ impl SettingsTab {
                         .min_col_width(MIN_COLUMN_SIZE)
                         .show(ui, |ui| {
                             if let Some(session_fragment) = &mut self.session_settings_json {
+                                // What the chosen codec does not use is greyed out (unused_with_codec).
+                                super::set_preferred_codec(
+                                    session_fragment["video"]["preferred_codec"]["variant"]
+                                        .as_str()
+                                        .unwrap_or(""),
+                                );
                                 let session_fragments_mut =
                                     session_fragment.as_object_mut().unwrap();
 
@@ -206,6 +249,24 @@ impl SettingsTab {
                                     })
                                     .unwrap();
 
+                                // Rendering: each switch with its default values right under it.
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let response = match &mut entry.control {
+                                    super::SettingControl::Section(section) if entry.id.id == "rendering" => {
+                                        self.game_profiles.defaults_begin();
+                                        let profiles = &mut self.game_profiles;
+                                        let response = section.ui_with(
+                                            ui,
+                                            &mut session_fragments_mut[&entry.id.id],
+                                            false,
+                                            &mut |ui, id| profiles.defaults_rows(ui, id, globals),
+                                        );
+                                        self.game_profiles.defaults_end();
+                                        response
+                                    }
+                                    control => control.ui(ui, &mut session_fragments_mut[&entry.id.id], false),
+                                };
+                                #[cfg(target_arch = "wasm32")]
                                 let response = entry.control.ui(
                                     ui,
                                     &mut session_fragments_mut[&entry.id.id],
@@ -219,14 +280,6 @@ impl SettingsTab {
                                 ui.end_row();
                             }
                         });
-                    // Rendering: the game profiles under the switch.
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.selected_top_tab_id == "rendering" {
-                        let master = self.session_settings_json.as_ref().is_some_and(|s| {
-                            s["rendering"]["foveated_rendering"].as_bool() == Some(true)
-                        });
-                        self.game_profiles.ui(ui, master);
-                    }
                 });
         }
 

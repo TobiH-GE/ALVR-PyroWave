@@ -325,6 +325,10 @@ std::mutex g_initMutex;
 // every device, the functions being the runtime's).
 void InitDevice(ID3D12Device* device) {
     std::lock_guard<std::mutex> lock(g_initMutex);
+    if (InitMinHook()) {
+        // Upscaling's MIP bias, with or without variable rate shading.
+        D3d12MipBiasInstall(device);
+    }
     if (g_ready || !InitMinHook()) {
         return;
     }

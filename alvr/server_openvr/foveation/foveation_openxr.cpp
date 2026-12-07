@@ -27,6 +27,7 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 
 namespace fov {
@@ -38,6 +39,22 @@ const char kLayerName[] = "XR_APILAYER_ALVR_foveation";
 bool g_passive = false;
 
 PFN_xrGetInstanceProcAddr g_next = nullptr;
+// The next xrGetInstanceProcAddr per live instance. Unity creates an instance, destroys it and
+// creates another, and the runtime may be unloaded in between: a layer above us (KRVR) asking with
+// the old instance or none then made g_next call into nothing (Wake, 2026-10-24).
+std::mutex g_instancesMutex;
+std::unordered_map<XrInstance, PFN_xrGetInstanceProcAddr> g_instances;
+
+// The next xrGetInstanceProcAddr to ask for `instance`: its own, for no instance one of a live
+// instance (the runtime is loaded then); null when there is none to ask safely.
+PFN_xrGetInstanceProcAddr NextFor(XrInstance instance) {
+    std::lock_guard<std::mutex> lock(g_instancesMutex);
+    if (instance == XR_NULL_HANDLE) {
+        return g_instances.empty() ? nullptr : g_instances.begin()->second;
+    }
+    const auto found = g_instances.find(instance);
+    return found != g_instances.end() ? found->second : nullptr;
+}
 PFN_xrCreateSession g_createSession = nullptr;
 PFN_xrDestroySession g_destroySession = nullptr;
 PFN_xrCreateSwapchain g_createSwapchain = nullptr;
@@ -45,6 +62,7 @@ PFN_xrDestroySwapchain g_destroySwapchain = nullptr;
 PFN_xrEnumerateSwapchainImages g_enumerateSwapchainImages = nullptr;
 PFN_xrAcquireSwapchainImage g_acquireSwapchainImage = nullptr;
 PFN_xrEndFrame g_endFrame = nullptr;
+PFN_xrEnumerateViewConfigurationViews g_enumerateViews = nullptr;
 
 enum class Api { None, D3D11, D3D12, Vulkan, Other };
 
@@ -200,7 +218,8 @@ XRAPI_ATTR XrResult XRAPI_CALL Layer_AcquireSwapchainImage(XrSwapchain swapchain
 // The two views of the frame's first stereo projection layer, handed over as OpenVR's Submit
 // would: the image last acquired from each view's swapchain, and the rectangle the eye covers.
 void OnEndFrame(const XrFrameEndInfo* info) {
-    if (info == nullptr || !DriverPresent()) {
+    // An OpenVR game through OpenComposite: its own Submit gives the eyes (g_openVrGame).
+    if (info == nullptr || !DriverPresent() || g_openVrGame) {
         return;
     }
     const XrCompositionLayerProjection* projection = nullptr;
@@ -214,6 +233,30 @@ void OnEndFrame(const XrFrameEndInfo* info) {
     }
     if (projection == nullptr) {
         return;
+    }
+    {
+        // What rides along with the left view (foveation_guides.cpp, only logged).
+        bool depth = false, warp = false;
+        uint32_t dw = 0, dh = 0, ww = 0, wh = 0;
+        float nearZ = 0, farZ = 0, minDepth = 0, maxDepth = 0;
+        for (auto* next = static_cast<const XrBaseInStructure*>(projection->views[0].next); next != nullptr; next = next->next) {
+            if (next->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+                auto* d = reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(next);
+                depth = true;
+                dw = uint32_t(d->subImage.imageRect.extent.width);
+                dh = uint32_t(d->subImage.imageRect.extent.height);
+                nearZ = d->nearZ;
+                farZ = d->farZ;
+                minDepth = d->minDepth;
+                maxDepth = d->maxDepth;
+            } else if (next->type == XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB) {
+                auto* w = reinterpret_cast<const XrCompositionLayerSpaceWarpInfoFB*>(next);
+                warp = true;
+                ww = uint32_t(w->motionVectorSubImage.imageRect.extent.width);
+                wh = uint32_t(w->motionVectorSubImage.imageRect.extent.height);
+            }
+        }
+        GuidesOpenXrFrame(depth, dw, dh, nearZ, farZ, minDepth, maxDepth, warp, ww, wh);
     }
     std::lock_guard<std::mutex> lock(g_xrMutex);
     if (g_session.api != Api::D3D11 && g_session.api != Api::D3D12 && g_session.api != Api::Vulkan) {
@@ -269,16 +312,60 @@ XRAPI_ATTR XrResult XRAPI_CALL Layer_EndFrame(XrSession session, const XrFrameEn
     return g_endFrame(session, info);
 }
 
+// The size the game renders each view at: lowered for upscaling (fov::ScaleRenderSize), the driver
+// scales the eyes back up when it composes the frame.
+XRAPI_ATTR XrResult XRAPI_CALL Layer_EnumerateViewConfigurationViews(XrInstance instance, XrSystemId system,
+                                                                     XrViewConfigurationType type, uint32_t capacity,
+                                                                     uint32_t* count, XrViewConfigurationView* views) {
+    // The next one's function for this very instance: Unity creates an instance, destroys it and
+    // creates another, and a pointer kept from the first may point into a runtime unloaded since
+    // (Wake crashed calling into nothing, 2026-10-24).
+    PFN_xrEnumerateViewConfigurationViews next = nullptr;
+    const PFN_xrGetInstanceProcAddr nextProcAddr = NextFor(instance);
+    if (nextProcAddr == nullptr
+        || XR_FAILED(nextProcAddr(instance, "xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction*>(&next)))
+        || next == nullptr) {
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    const XrResult result = next(instance, system, type, capacity, count, views);
+    if (XR_SUCCEEDED(result) && views != nullptr && count != nullptr) {
+        for (uint32_t i = 0; i < *count && i < capacity; i++) {
+            ScaleRenderSize(views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight,
+                            "OpenXR recommendedImageRect");
+        }
+    }
+    return result;
+}
+
+// The instance gone: its next xrGetInstanceProcAddr is no longer asked.
+XRAPI_ATTR XrResult XRAPI_CALL Layer_DestroyInstance(XrInstance instance) {
+    PFN_xrDestroyInstance next = nullptr;
+    const PFN_xrGetInstanceProcAddr nextProcAddr = NextFor(instance);
+    if (nextProcAddr == nullptr
+        || XR_FAILED(nextProcAddr(instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&next))) || next == nullptr) {
+        return XR_ERROR_HANDLE_INVALID;
+    }
+    const XrResult result = next(instance);
+    std::lock_guard<std::mutex> lock(g_instancesMutex);
+    g_instances.erase(instance);
+    return result;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL Layer_GetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
-    if (g_next == nullptr) {
+    const PFN_xrGetInstanceProcAddr next = NextFor(instance);
+    if (next == nullptr) {
         // Asked before any instance (the loader looks for xrInitializeLoaderKHR right after the
-        // negotiation): the layer has nothing of its own then.
+        // negotiation), or for one already destroyed: the layer has nothing of its own then.
         if (function != nullptr) {
             *function = nullptr;
         }
-        return XR_ERROR_FUNCTION_UNSUPPORTED;
+        return instance == XR_NULL_HANDLE ? XR_ERROR_FUNCTION_UNSUPPORTED : XR_ERROR_HANDLE_INVALID;
     }
-    const XrResult result = g_next(instance, name, function);
+    const XrResult result = next(instance, name, function);
+    if (XR_SUCCEEDED(result) && name != nullptr && strcmp(name, "xrDestroyInstance") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&Layer_DestroyInstance);
+        return result;
+    }
     if (XR_FAILED(result) || name == nullptr || g_passive) {
         return result;
     }
@@ -295,9 +382,11 @@ XRAPI_ATTR XrResult XRAPI_CALL Layer_GetInstanceProcAddr(XrInstance instance, co
         { "xrEnumerateSwapchainImages", reinterpret_cast<PFN_xrVoidFunction>(&Layer_EnumerateSwapchainImages) },
         { "xrAcquireSwapchainImage", reinterpret_cast<PFN_xrVoidFunction>(&Layer_AcquireSwapchainImage) },
         { "xrEndFrame", reinterpret_cast<PFN_xrVoidFunction>(&Layer_EndFrame) },
+        { "xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction>(&Layer_EnumerateViewConfigurationViews) },
     };
     for (const auto& i : kIntercepts) {
-        if (strcmp(name, i.name) == 0) {
+        if (strcmp(name, i.name) == 0
+            && (i.ours != reinterpret_cast<PFN_xrVoidFunction>(&Layer_EnumerateViewConfigurationViews) || g_enumerateViews != nullptr)) {
             *function = i.ours;
             break;
         }
@@ -320,6 +409,13 @@ XRAPI_ATTR XrResult XRAPI_CALL Layer_CreateApiLayerInstance(const XrInstanceCrea
     XrApiLayerCreateInfo chain = *layerInfo;
     chain.nextInfo = layerInfo->nextInfo->next;
     const XrResult result = layerInfo->nextInfo->nextCreateApiLayerInstance(info, &chain, instance);
+    if (XR_SUCCEEDED(result)) {
+        std::lock_guard<std::mutex> lock(g_instancesMutex);
+        g_instances[*instance] = g_next;
+    }
+    if (XR_SUCCEEDED(result) && info != nullptr) {
+        GuidesOpenXrExtensions(info->enabledExtensionNames, info->enabledExtensionCount);
+    }
     if (XR_FAILED(result) || g_passive) {
         return result;
     }
@@ -330,6 +426,8 @@ XRAPI_ATTR XrResult XRAPI_CALL Layer_CreateApiLayerInstance(const XrInstanceCrea
         Log("OpenXR: the runtime lacks core functions\n");
         return XR_ERROR_INITIALIZATION_FAILED;
     }
+    // Not needed for foveated rendering: without it the game just keeps its render size.
+    Next(*instance, "xrEnumerateViewConfigurationViews", g_enumerateViews);
     Log("OpenXR instance of \"%s\" (engine \"%s\"): layer active\n", info->applicationInfo.applicationName,
         info->applicationInfo.engineName);
     // A Vulkan game creates its device after this: vkCreateDevice hooked as soon as Vulkan is in.
@@ -355,7 +453,7 @@ extern "C" __declspec(dllexport) XrResult XRAPI_CALL xrNegotiateLoaderApiLayerIn
         Log("OpenXR loader negotiation: not a loader this layer works with\n");
         return XR_ERROR_INITIALIZATION_FAILED;
     }
-    g_passive = AntiCheatProcess() || !DriverPresent() || ExcludedProcess();
+    g_passive = AntiCheatProcess() || !DriverPresent() || ExcludedProcess() || GuidesOnly();
     g_openXr = !g_passive;
     request->layerInterfaceVersion = XR_CURRENT_LOADER_API_LAYER_VERSION;
     // The newest API version the loader and the layer both know; the layer only passes calls on.

@@ -62,6 +62,10 @@ impl Control {
         }
 
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // A setting the chosen codec does not use (see section.rs).
+            if super::drawing_unused() {
+                ui.disable();
+            }
             if alvr_gui_common::switch(ui, enabled_mut).clicked() {
                 request = get_request(&self.nesting_info, *enabled_mut);
             }
@@ -84,6 +88,12 @@ impl Control {
                 .content_control
                 .ui(ui, &mut session_switch_mut["content"], false)
                 .or(request);
+        } else if super::grey_when_off(&self.nesting_info.path) {
+            // Shown greyed out (and not editable) while off.
+            ui.end_row();
+            super::with_switched_off(&self.nesting_info.path, || {
+                self.content_control.ui(ui, &mut session_switch_mut["content"], false)
+            });
         }
 
         request

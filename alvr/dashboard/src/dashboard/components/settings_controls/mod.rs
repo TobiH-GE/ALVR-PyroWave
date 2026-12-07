@@ -22,6 +22,147 @@ use std::collections::HashMap;
 
 pub const INDENTATION_STEP: f32 = 20.0;
 
+thread_local! {
+    // The codec chosen under Video ("H264", "Hevc", "AV1", "PyroWave"), set by the settings tab
+    // before it draws (set_preferred_codec), for unused_with_codec.
+    static PREFERRED_CODEC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+thread_local! {
+    // While a section draws an entry unused_with_codec names: the heads of switches and choices
+    // (one grid cell each) disable themselves; their content, entries of sections of their own, is
+    // checked by its own path. A whole entry cannot go into a disabled child Ui, since content
+    // spanning grid rows ends them on the Ui it is given.
+    static DRAWING_UNUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    // Switches that are off but show their content greyed out (GREY_WHEN_OFF), while it draws:
+    // their paths, for switched_off.
+    static SWITCHED_OFF: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Switches whose content stays in view, greyed out, while they are off (else it is hidden):
+// the Rendering tab's lens mask, like the defaults under its other switches.
+const GREY_WHEN_OFF: &[&[&str]] = &[&["session_settings", "rendering", "hidden_area"]];
+
+fn path_names(path: &[PathSegment]) -> Vec<String> {
+    path.iter()
+        .filter_map(|segment| match segment {
+            PathSegment::Name(name) => Some(name.clone()),
+            PathSegment::Index(_) => None,
+        })
+        .collect()
+}
+
+pub fn grey_when_off(path: &[PathSegment]) -> bool {
+    let names = path_names(path);
+    GREY_WHEN_OFF.iter().any(|p| names.iter().map(String::as_str).eq(p.iter().copied()))
+}
+
+// Draws a switch's content while it is off (see SWITCHED_OFF).
+pub fn with_switched_off<R>(path: &[PathSegment], draw: impl FnOnce() -> R) -> R {
+    SWITCHED_OFF.with(|s| s.borrow_mut().push(path_names(path)));
+    let result = draw();
+    SWITCHED_OFF.with(|s| s.borrow_mut().pop());
+    result
+}
+
+// Whether the setting at `path` is under a switch that is off (greyed out, not editable).
+pub fn switched_off(path: &[PathSegment]) -> Option<&'static str> {
+    let names = path_names(path);
+    SWITCHED_OFF
+        .with(|s| s.borrow().iter().any(|off| names.starts_with(off)))
+        .then_some("Off: turn the switch above on to change it.")
+}
+
+// See DRAWING_UNUSED.
+pub fn drawing_unused() -> bool {
+    DRAWING_UNUSED.with(|d| d.get())
+}
+
+// Draws with DRAWING_UNUSED set to `unused`, as it was afterwards.
+pub fn with_drawing_unused<R>(unused: bool, draw: impl FnOnce() -> R) -> R {
+    let before = DRAWING_UNUSED.with(|d| d.replace(unused));
+    let result = draw();
+    DRAWING_UNUSED.with(|d| d.set(before));
+    result
+}
+
+pub fn set_preferred_codec(codec: &str) {
+    PREFERRED_CODEC.with(|c| {
+        if *c.borrow() != codec {
+            *c.borrow_mut() = codec.to_string();
+        }
+    });
+}
+
+// Whether the setting at `path` has no effect with the codec chosen under Video: shown greyed
+// out and not editable. From what each encoder reads (VideoEncoderPyroWave.cpp and
+// PyroWaveMotion.cpp; VideoEncoderNVENC.cpp and the others; the client decodes PyroWave with its own
+// decoder, full range). Settings of the frame render (resolution, foveated encoding, color
+// correction, encoding gamma, HDR) apply to every codec.
+pub fn unused_with_codec(path: &[PathSegment]) -> Option<&'static str> {
+    let names = path
+        .iter()
+        .filter_map(|segment| match segment {
+            PathSegment::Name(name) => Some(name.as_str()),
+            PathSegment::Index(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let tail = match names.as_slice() {
+        ["session_settings", "video", rest @ ..] => rest,
+        _ => return None,
+    };
+    PREFERRED_CODEC.with(|codec| {
+        let codec = codec.borrow();
+        let unused = match codec.as_str() {
+            "PyroWave" => matches!(
+                tail,
+                ["bitrate", ..]
+                    | ["force_software_decoder", ..]
+                    | ["mediacodec_extra_options", ..]
+                    // The client's own foveation, post-processing and upscaling of the decoded
+                    // frame (the game's upscaling is under Rendering).
+                    | ["clientside_foveation", ..]
+                    | ["clientside_post_processing", ..]
+                    | ["upscaling", ..]
+                    | ["encoder_config", "quality_preset", ..]
+                    | ["encoder_config", "enable_vbaq", ..]
+                    | ["encoder_config", "rate_control_mode", ..]
+                    | ["encoder_config", "h264_profile", ..]
+                    | ["encoder_config", "entropy_coding", ..]
+                    | ["encoder_config", "filler_data", ..]
+                    | ["encoder_config", "use_10bit", ..]
+                    | ["encoder_config", "server_overrides_use_10bit", ..]
+                    | ["encoder_config", "use_full_range", ..]
+                    | ["encoder_config", "server_overrides_use_full_range", ..]
+                    | ["encoder_config", "nvenc", ..]
+                    | ["encoder_config", "amf", ..]
+                    | ["encoder_config", "software", ..]
+            ),
+            "" => false,
+            other => {
+                // The PyroWave encoder's own settings. The motion vectors, which NVENC's frames
+                // get as well (FrameMotion.cpp), are in Video → Frame interpolation.
+                matches!(tail, ["encoder_config", "pyrowave", ..])
+                    || (other != "H264"
+                        && matches!(
+                            tail,
+                            ["encoder_config", "h264_profile", ..] | ["encoder_config", "entropy_coding", ..]
+                        ))
+                    || (other != "Hevc" && matches!(tail, ["encoder_config", "nvenc", "mv_hevc", ..]))
+            }
+        };
+        unused.then_some(match codec.as_str() {
+            "PyroWave" => "Not used with PyroWave (the codec chosen above).",
+            "H264" => "Not used with H264 (the codec chosen above).",
+            "Hevc" => "Not used with HEVC (the codec chosen above).",
+            _ => "Not used with AV1 (the codec chosen above).",
+        })
+    })
+}
+
 fn get_single_value(
     nesting_info: &NestingInfo,
     leaf: PathSegment,

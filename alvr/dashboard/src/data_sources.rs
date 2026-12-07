@@ -128,6 +128,8 @@ impl DataSources {
         let running = Arc::new(RelaxedAtomic::new(true));
         let (requests_sender, requests_receiver) = mpsc::channel();
         let server_connected = Arc::new(RelaxedAtomic::new(false));
+        // For the ping thread (the events thread takes `context` itself).
+        let ping_context = context.clone();
 
         let session_manager = get_local_session_source();
         let port = session_manager.settings().connection.web_server_port;
@@ -379,10 +381,12 @@ impl DataSources {
             let running = Arc::clone(&running);
             let session_source = Arc::clone(&session_source);
             let server_connected = Arc::clone(&server_connected);
+            let context = ping_context;
             move || {
                 const PING_INTERVAL: Duration = Duration::from_secs(1);
                 let mut deadline = Instant::now();
                 let uri = format!("http://127.0.0.1:{port}/api/version");
+                let mut runtimes_before = None;
 
                 let request_agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(LOCAL_REQUEST_TIMEOUT))
@@ -428,6 +432,15 @@ impl DataSources {
                         }
                     }
 
+                    // A change shown at once (egui draws again only on input otherwise: a stopped
+                    // ALVR-Host stayed "Connected" until the mouse moved): the server's connection,
+                    // and SteamVR or the ALVR-Host starting or ending.
+                    let runtimes = crate::steamvr_launcher::runtime_states();
+                    let runtimes = Some((runtimes.steamvr, runtimes.alvr_host));
+                    if server_connected.value() != connected || runtimes != runtimes_before {
+                        context.request_repaint();
+                    }
+                    runtimes_before = runtimes;
                     server_connected.set(connected);
 
                     deadline += PING_INTERVAL;

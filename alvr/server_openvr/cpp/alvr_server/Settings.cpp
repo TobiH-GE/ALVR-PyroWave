@@ -93,12 +93,21 @@ void Settings::Load() {
         m_pyroWaveHighPriorityQueue = config.get("pyrowave_high_priority_queue").get<bool>();
         m_pyroWaveMotionVectors = config.get("pyrowave_motion_vectors").get<bool>();
         m_pyroWaveMotionChoice = config.get("pyrowave_motion_choice").get<bool>();
+        m_pyroWaveMotionChoiceEdges = config.get("pyrowave_motion_choice_edges").get<bool>();
+        m_pyroWaveMotionChoiceRigidText = config.get("pyrowave_motion_choice_rigid_text").get<bool>();
+        m_pyroWaveFrameGeneration = (uint32_t)config.get("pyrowave_frame_generation").get<int64_t>();
+        m_pyroWaveMotionChoicePerFrame = config.get("pyrowave_motion_choice_per_generated_frame").get<bool>();
+        m_pyroWaveMotionCutPercent = (uint32_t)config.get("pyrowave_motion_vectors_cut_percent").get<int64_t>();
         m_pyroWaveMotionLevel = (uint32_t)config.get("pyrowave_motion_vectors_level").get<int64_t>();
         m_pyroWaveMotionBothDirections = config.get("pyrowave_motion_vectors_both_directions").get<bool>();
         m_pyroWaveMotionQuarterResolution = config.get("pyrowave_motion_vectors_quarter_resolution").get<bool>();
         m_pyroWaveMotionGrid = (uint32_t)config.get("pyrowave_motion_vectors_grid").get<int64_t>();
         m_pyroWaveMotionNeighbourhoodCheck = config.get("pyrowave_motion_vectors_neighbourhood_check").get<bool>();
         m_pyroWaveMotionPatternCheck = config.get("pyrowave_motion_vectors_pattern_check").get<bool>();
+        m_pyroWaveMotionSurroundings = config.get("pyrowave_motion_vectors_follow_surroundings").get<bool>();
+        m_pyroWaveMotionFromGame = config.get("pyrowave_motion_vectors_from_game").get<bool>();
+        m_pyroWaveMotionCompensateRotation = config.get("pyrowave_motion_vectors_compensate_rotation").get<bool>();
+        m_pyroWaveMotionRotationHints = config.get("pyrowave_motion_vectors_rotation_hints").get<bool>();
 
         m_nvencTuningPreset = (uint32_t)config.get("nvenc_tuning_preset").get<int64_t>();
         m_nvencMultiPass = (uint32_t)config.get("nvenc_multi_pass").get<int64_t>();

@@ -17,12 +17,14 @@
 #include <cstdint>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "openvr.h"
 
 #include "../cpp/alvr_server/FoveatedRenderingShared.h"
 
+struct ID3D11Device;
 struct ID3D12Device;
 struct ID3D12Resource;
 struct ID3D12CommandQueue;
@@ -31,6 +33,28 @@ namespace fov {
 
 // %TEMP%\alvr_foveation.log, shared by every game the DLL runs in.
 void Log(const char* format, ...);
+// foveation_guides.cpp: only looks for depth and motion vectors the game could hand over, and
+// logs what it finds ("Guides:" lines).
+// The file alvr_guides_probe is in the temp directory: the DLL only looks (GuidesTick every few
+// seconds from its own thread) and hooks nothing, whatever the driver's settings say.
+bool GuidesOnly();
+// foveation_guides_streamline.cpp: in the look-only mode, reads along at NVIDIA Streamline's
+// calls (which textures hold depth and motion vectors, with which camera).
+void GuidesStreamlineTick();
+// The look-only mode's thread; does not return.
+void GuidesLoop();
+// The look-only mode's Submit (the only thing it hooks): the HUD experiment's copies.
+void GuidesSubmit(vr::EVREye eye, const vr::Texture_t* texture);
+void GuidesTick();
+void GuidesOpenXrExtensions(const char* const* names, uint32_t count);
+void GuidesOpenXrFrame(bool hasDepth, uint32_t width, uint32_t height, float nearZ, float farZ, float minDepth, float maxDepth,
+                       bool hasSpaceWarp, uint32_t warpWidth, uint32_t warpHeight);
+
+// %TEMP%\ (with its backslash), found once; empty when there is none.
+const std::string& TempDir();
+// Whether the file %TEMP%\<name> exists, which a diagnosis started by hand puts there; it is
+// removed then. Asked on every Submit, so looked for at most every 250 ms per name.
+bool TakeTrigger(const char* name);
 
 enum class Layout { None, Separate, Combined, Array };
 
@@ -56,6 +80,12 @@ extern std::set<void*> g_eyeImages[2];
 // xrEndFrame, and the OpenVR Submit (which SteamVR's OpenXR runtime calls itself) is left alone.
 extern std::atomic<bool> g_openXr;
 
+// Set when the game itself asks openvr_api.dll for its interfaces: an OpenVR game. Through
+// OpenComposite (OpenVR -> OpenXR) the layer is in it too, but the eyes still come from the
+// game's own Submit, as under SteamVR: xrEndFrame only carries OpenComposite's copies of them,
+// not the targets the game renders into.
+extern std::atomic<bool> g_openVrGame;
+
 // The eyes as a frame hands them over (OpenVR's Submit, or xrEndFrame made into one).
 void SubmitEye(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds, vr::EVRSubmitFlags flags);
 
@@ -64,8 +94,30 @@ bool InitMinHook();
 bool DriverPresent();
 // Whether the game has an anti-cheat (its files near the executable): then the DLL does nothing.
 bool AntiCheatProcess();
-// Whether the game's profile turns foveated rendering off: then the DLL does nothing either.
+// Whether the game's profile turns foveated rendering and upscaling off: then the DLL does nothing
+// either.
 bool ExcludedProcess();
+// Upscaling: the render size the game is told (OpenVR's recommended render target size, OpenXR's
+// recommended image rectangle), lowered by the render scale of its profile; the driver scales the
+// eyes back up. `api` names the call, for the log.
+void ScaleRenderSize(uint32_t& width, uint32_t& height, const char* api);
+// Upscaling's MIP bias for the game's texture samplers (negative, 0 none): the driver's value now.
+float MipBias();
+
+// --- MIP bias (foveation_mipbias.cpp): the game's textures as detailed as at the full render size ---
+
+// Whether a sampler gets the bias: anisotropic filtering, mip levels to choose from, no bias of
+// its own and no comparison (shadow maps). Post-processing never filters anisotropically, so the
+// passes that read a texture at an exact level keep it.
+bool MipBiasWanted(bool anisotropic, float maxAnisotropy, float bias, float minLod, float maxLod, bool comparison);
+// D3D11: the samplers the game binds for pixel shaders, swapped for copies with the bias (on the
+// immediate and the deferred contexts). Once per process.
+void D3d11MipBiasInstall(ID3D11Device* device);
+// The driver's value read again (on each Submit): D3D11's copies follow it at once.
+void D3d11MipBiasRefresh();
+// D3D12: samplers created in descriptor heaps and the static samplers of root signatures, from
+// then on. Once per process.
+void D3d12MipBiasInstall(ID3D12Device* device);
 // What a pattern depends on besides its target and the driver's parameters: the eyes' layout,
 // sizes and bounds. Games with dynamic resolution switch between a few bounds all the time, so
 // patterns are kept per key rather than rebuilt.

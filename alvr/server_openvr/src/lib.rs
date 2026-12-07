@@ -357,15 +357,20 @@ extern "C" fn send_video_packets(
         let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, total) };
 
         let mut offset = 0;
-        let packets = alvr_server_core::pooled_packet_buffers(sizes.iter().map(|size| {
-            let packet = &buffer[offset..offset + *size as usize];
-            offset += *size as usize;
-            packet
-        }));
+        let headroom = alvr_server_core::video_packet_headroom();
+        let packets = alvr_server_core::pooled_packet_buffers(
+            sizes.iter().map(|size| {
+                let packet = &buffer[offset..offset + *size as usize];
+                offset += *size as usize;
+                packet
+            }),
+            headroom,
+        );
 
         context.send_video_frame_piece(
             Duration::from_nanos(timestamp_ns),
             packets,
+            headroom,
             is_idr,
             first_piece,
             last_piece,
@@ -446,6 +451,23 @@ pub unsafe extern "C" fn HmdDriverFactory(
     interface_name: *const c_char,
     return_code: *mut i32,
 ) -> *mut c_void {
+    // Only a request for the device provider starts the driver: SteamVR's server and the
+    // ALVR-Host ask for it. Others ask for other interfaces only, above all Steam itself (steam.exe
+    // loads SteamVR's client, which asks every registered driver for an IVRWatchdogProvider, a
+    // thing this driver never had): starting the server there kept ports 8082 and 9943 in Steam's
+    // process (a later SteamVR or ALVR-Host panicked on them, the dashboard took Steam for a
+    // connected SteamVR) and ran the whole driver inside Steam.
+    if interface_name.is_null()
+        || !std::ffi::CStr::from_ptr(interface_name)
+            .to_bytes()
+            .starts_with(b"IServerTrackedDeviceProvider_")
+    {
+        if !return_code.is_null() {
+            *return_code = 105; // VRInitError_Init_InterfaceNotFound
+        }
+        return ptr::null_mut();
+    }
+
     let Ok(driver_dir) = alvr_server_io::get_driver_dir_from_registered() else {
         return ptr::null_mut();
     };

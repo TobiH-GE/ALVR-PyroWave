@@ -12,7 +12,7 @@ mod tracking;
 mod web_server;
 
 pub use c_api::*;
-pub use connection::pooled_packet_buffers;
+pub use connection::{pooled_packet_buffers, video_packet_headroom};
 pub use logging_backend::init_logging;
 pub use tracking::HandType;
 
@@ -372,7 +372,7 @@ impl ServerCoreContext {
     pub fn send_video_nal(&self, target_timestamp: Duration, nal_buffer: Vec<u8>, is_idr: bool) {
         dbg_server_core!("send_video_nal");
 
-        self.send_video_frame_piece(target_timestamp, vec![nal_buffer], is_idr, true, true);
+        self.send_video_frame_piece(target_timestamp, vec![nal_buffer], 0, is_idr, true, true);
     }
 
     // Sends a piece of one frame as video packets that share its timestamp, each its own
@@ -381,10 +381,12 @@ impl ServerCoreContext {
     // piece are flagged, a frame in one piece is both. Each piece is queued as it comes; once one
     // is dropped the rest of that frame is too, and the frame is reported to the statistics once,
     // with its last piece.
+    // `headroom`: bytes free in front of each packet's data (pooled_packet_buffers), 0 for none.
     pub fn send_video_frame_piece(
         &self,
         target_timestamp: Duration,
         packets: Vec<Vec<u8>>,
+        headroom: usize,
         is_idr: bool,
         first_piece: bool,
         last_piece: bool,
@@ -399,7 +401,10 @@ impl ServerCoreContext {
         static FRAME_DROPPED: AtomicBool = AtomicBool::new(false);
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
-            let buffer_size = packets.iter().map(|packet| packet.len()).sum::<usize>();
+            let buffer_size = packets
+                .iter()
+                .map(|packet| packet.len().saturating_sub(headroom))
+                .sum::<usize>();
 
             if first_piece {
                 FRAME_BYTES.store(0, Ordering::Relaxed);
@@ -447,17 +452,21 @@ impl ServerCoreContext {
             {
                 // Motion packets for the headset's frame interpolation (their prefix starts with 0xffff,
                 // see FrameMotion.h) are not video: the mirror and the recording skip them.
-                let is_video = |packet: &&Vec<u8>| !packet.starts_with(&[0xff, 0xff]);
+                let is_video = |packet: &&Vec<u8>| {
+                    !packet[headroom.min(packet.len())..].starts_with(&[0xff, 0xff])
+                };
 
                 if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
                     for packet in packets.iter().filter(is_video) {
-                        sender.send(packet.clone()).ok();
+                        sender
+                            .send(packet[headroom.min(packet.len())..].to_vec())
+                            .ok();
                     }
                 }
 
                 if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
                     for packet in packets.iter().filter(is_video) {
-                        file.write_all(packet).ok();
+                        file.write_all(&packet[headroom.min(packet.len())..]).ok();
                     }
                 }
 
@@ -471,6 +480,7 @@ impl ServerCoreContext {
                             is_idr,
                         },
                         payload,
+                        headroom,
                     })
                     .collect::<Vec<_>>();
 

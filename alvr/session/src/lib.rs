@@ -122,12 +122,21 @@ pub struct OpenvrConfig {
     pub pyrowave_high_priority_queue: bool,
     pub pyrowave_motion_vectors: bool,
     pub pyrowave_motion_choice: bool,
+    pub pyrowave_motion_choice_edges: bool,
+    pub pyrowave_motion_choice_rigid_text: bool,
+    pub pyrowave_frame_generation: u32,
+    pub pyrowave_motion_choice_per_generated_frame: bool,
+    pub pyrowave_motion_vectors_cut_percent: u32,
     pub pyrowave_motion_vectors_level: u32,
     pub pyrowave_motion_vectors_both_directions: bool,
     pub pyrowave_motion_vectors_quarter_resolution: bool,
     pub pyrowave_motion_vectors_grid: u32,
     pub pyrowave_motion_vectors_neighbourhood_check: bool,
     pub pyrowave_motion_vectors_pattern_check: bool,
+    pub pyrowave_motion_vectors_follow_surroundings: bool,
+    pub pyrowave_motion_vectors_from_game: bool,
+    pub pyrowave_motion_vectors_compensate_rotation: bool,
+    pub pyrowave_motion_vectors_rotation_hints: bool,
 
     // these settings are not used on the C++ side, but we need them to correctly trigger a SteamVR
     // restart
@@ -200,6 +209,11 @@ impl SessionConfig {
     pub fn merge_from_json(&mut self, json_value: &json::Value) -> Result<()> {
         const SESSION_SETTINGS_STR: &str = "session_settings";
 
+        let mut moved = json_value.clone();
+        carry_over_moved_settings(&mut moved);
+        carry_over_frame_generation(&mut moved);
+        let json_value = &moved;
+
         if let Ok(session_desc) = json::from_value(json_value.clone()) {
             *self = session_desc;
             return Ok(());
@@ -270,6 +284,115 @@ impl SessionConfig {
 // all data is lost.
 // Future strategies: check if value respects schema constraints, fuzzy field name matching, accept
 // integer to float and float to integer, tree traversal.
+// Settings that moved to another place, carried over from where an older session.json has them
+// (the extrapolation below only knows fields by their own place): the motion vectors went from
+// video.encoder_config.pyrowave to video.frame_interpolation (2026-11-10). Only when the new
+// place is not there yet, so later changes there are never overwritten.
+fn carry_over_moved_settings(session_json: &mut json::Value) {
+    const MOTION: [&str; 8] = [
+        "motion_vectors",
+        "motion_choice",
+        "motion_vectors_level",
+        "motion_vectors_both_directions",
+        "motion_vectors_quarter_resolution",
+        "motion_vectors_grid",
+        "motion_vectors_neighbourhood_check",
+        "motion_vectors_pattern_check",
+    ];
+    let Some(video) = session_json
+        .get_mut("session_settings")
+        .and_then(|s| s.get_mut("video"))
+        .and_then(|v| v.as_object_mut())
+    else {
+        return;
+    };
+    if video.contains_key("frame_interpolation") {
+        return;
+    }
+    let Some(pyrowave) = video
+        .get("encoder_config")
+        .and_then(|e| e.get("pyrowave"))
+        .and_then(|p| p.as_object())
+    else {
+        return;
+    };
+    let carried = MOTION
+        .iter()
+        .filter_map(|key| pyrowave.get(*key).map(|value| (key.to_string(), value.clone())))
+        .collect::<json::Map<_, _>>();
+    if !carried.is_empty() {
+        let mut section = carried;
+        section.insert("gui_collapsed".into(), json::Value::Bool(true));
+        video.insert("frame_interpolation".into(), json::Value::Object(section));
+    }
+}
+
+// "Frame generation" (2026-11-15). Before it Preferred FPS was the rate SteamVR ran at: 45 for
+// a headset that shows 90 Hz and generates every second frame, 30 with frame_generation_3x, and
+// below 45 counted as 45 without that. Now Preferred FPS is what the headset shows and the
+// setting divides it. A session.json from before gets the setting that keeps it running as it
+// did; only while the setting is not there yet.
+fn carry_over_frame_generation(session_json: &mut json::Value) {
+    let Some(video) = session_json
+        .get_mut("session_settings")
+        .and_then(|s| s.get_mut("video"))
+        .and_then(|v| v.as_object_mut())
+    else {
+        return;
+    };
+    let Some(fps) = video.get("preferred_fps").and_then(|v| v.as_f64()) else {
+        return;
+    };
+    // From the parked frame generation "Host" (2026-11-19/20, branch parked/host-frame-generation):
+    // "Host" was the PC's generation through OFXR-Bridge, now Off; "Headset" held 2x/3x.
+    if let Some(generation) = video
+        .get_mut("frame_interpolation")
+        .and_then(|s| s.get_mut("frame_generation"))
+        .and_then(|g| g.as_object_mut())
+    {
+        let variant = generation.get("variant").and_then(|v| v.as_str()).map(str::to_owned);
+        let headset = generation
+            .get("Headset")
+            .and_then(|h| h.get("variant"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let carried = match (variant.as_deref(), headset.as_deref()) {
+            (Some("Host"), _) => Some("Off".to_owned()),
+            (Some("Headset"), Some(x @ ("X2" | "X3"))) => Some(x.to_owned()),
+            (Some("Headset"), _) => Some("X2".to_owned()),
+            _ => None,
+        };
+        if let Some(carried) = carried {
+            generation.clear();
+            generation.insert("variant".into(), json::json!(carried));
+        }
+        return;
+    }
+    let section = video.get("frame_interpolation").and_then(|v| v.as_object());
+    let three = section
+        .and_then(|s| s.get("frame_generation_3x"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ran_at = if three { fps } else { fps.max(45.0) };
+    let (variant, factor) = if ran_at < 37.5 {
+        ("X3", 3.0)
+    } else if ran_at < 60.0 {
+        ("X2", 2.0)
+    } else {
+        ("Off", 1.0)
+    };
+    if factor > 1.0 {
+        video.insert("preferred_fps".into(), json::json!((ran_at * factor).round()));
+    }
+    if let Some(section) = video
+        .entry("frame_interpolation")
+        .or_insert_with(|| json::json!({}))
+        .as_object_mut()
+    {
+        section.insert("frame_generation".into(), json::json!({ "variant": variant }));
+    }
+}
+
 fn extrapolate_session_settings_from_session_settings(
     old_session_settings: &json::Value,
     new_session_settings: &json::Value,
@@ -640,6 +763,77 @@ mod tests {
     #[test]
     fn test_session_to_settings() {
         let _settings = SessionConfig::default().to_settings();
+    }
+
+    // A session.json from before 2026-11-10, with the motion vectors still under
+    // video.encoder_config.pyrowave and not their defaults, keeps their values in
+    // video.frame_interpolation.
+    // A session.json from before "Frame generation" keeps running as it did: Preferred FPS
+    // becomes the headset's rate, the setting what divided it.
+    #[test]
+    fn test_frame_generation_carried_over() {
+        let carried = |fps: f64, section: json::Value| {
+            let mut session = json::json!({
+                "session_settings": { "video": { "preferred_fps": fps, "frame_interpolation": section } }
+            });
+            carry_over_frame_generation(&mut session);
+            let video = &session["session_settings"]["video"];
+            (
+                video["preferred_fps"].as_f64().unwrap(),
+                video["frame_interpolation"]["frame_generation"]["variant"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(carried(45.0, json::json!({})), (90.0, "X2".to_owned()));
+        assert_eq!(carried(50.0, json::json!({})), (100.0, "X2".to_owned()));
+        assert_eq!(
+            carried(30.0, json::json!({ "frame_generation_3x": true })),
+            (90.0, "X3".to_owned())
+        );
+        // Below 45 without the 3x switch counted as 45.
+        assert_eq!(carried(30.0, json::json!({})), (90.0, "X2".to_owned()));
+        assert_eq!(carried(90.0, json::json!({})), (90.0, "Off".to_owned()));
+        // Set already: nothing is touched.
+        assert_eq!(
+            carried(45.0, json::json!({ "frame_generation": { "variant": "Off" } })),
+            (45.0, "Off".to_owned())
+        );
+        // From the parked "Host" / "Headset" form: Host is Off, Headset its 2x/3x; the rate stays.
+        assert_eq!(
+            carried(90.0, json::json!({ "frame_generation": { "Headset": { "variant": "X2" }, "variant": "Host" } })),
+            (90.0, "Off".to_owned())
+        );
+        assert_eq!(
+            carried(90.0, json::json!({ "frame_generation": { "Headset": { "variant": "X3" }, "variant": "Headset" } })),
+            (90.0, "X3".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_motion_vectors_carried_over() {
+        let mut old = json::to_value(SessionConfig::default()).unwrap();
+        let video = &mut old["session_settings"]["video"];
+        let mut moved = video.as_object_mut().unwrap().remove("frame_interpolation").unwrap();
+        moved["motion_vectors"] = json::Value::Bool(true);
+        moved["motion_vectors_quarter_resolution"] = json::Value::Bool(true);
+        moved["motion_vectors_level"]["variant"] = json::Value::String("Fast".into());
+        let pyrowave = video["encoder_config"]["pyrowave"].as_object_mut().unwrap();
+        for (key, value) in moved.as_object().unwrap() {
+            if key != "gui_collapsed" {
+                pyrowave.insert(key.clone(), value.clone());
+            }
+        }
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&old).unwrap();
+        let settings = session.to_settings();
+        let fi = &settings.video.frame_interpolation;
+        assert!(fi.motion_vectors);
+        assert!(fi.motion_vectors_quarter_resolution);
+        assert!(matches!(fi.motion_vectors_level, settings::OpticalFlowPerfLevel::Fast));
+        assert!(fi.motion_choice);
     }
 
     #[test]

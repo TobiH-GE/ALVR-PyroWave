@@ -32,6 +32,6 @@ set MH=%HERE%third_party\minhook
 cl /nologo /O2 /MT /EHsc /std:c++17 /LD /W3 /DUNICODE /D_UNICODE ^
     /I"%MH%\include" /I"%HERE%third_party\nvapi" /I"%HERE%third_party\vulkan" /I"%HERE%third_party\openxr" /I"%HERE%..\..\..\openvr\headers" ^
     /Fo"%OBJ%\\" /Fe"%OUT%\%2" ^
-    "%HERE%alvr_foveation.cpp" "%HERE%foveation_vulkan.cpp" "%HERE%foveation_openxr.cpp" "%HERE%foveation_d3d12.cpp" "%HERE%foveation_probe.cpp" "%MH%\src\buffer.c" "%MH%\src\hook.c" "%MH%\src\trampoline.c" %3 %4 ^
+    "%HERE%alvr_foveation.cpp" "%HERE%foveation_vulkan.cpp" "%HERE%foveation_openxr.cpp" "%HERE%foveation_d3d12.cpp" "%HERE%foveation_probe.cpp" "%HERE%foveation_mipbias.cpp" "%HERE%foveation_guides.cpp" "%HERE%foveation_guides_streamline.cpp" "%MH%\src\buffer.c" "%MH%\src\hook.c" "%MH%\src\trampoline.c" %3 %4 ^
     /link /NOIMPLIB /NOEXP d3d11.lib psapi.lib
 exit /b %ERRORLEVEL%

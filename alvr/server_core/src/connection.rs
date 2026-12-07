@@ -50,6 +50,9 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
     pub payload: Vec<u8>,
+    // Bytes left free in front of the packet's data (pooled_packet_buffers): the socket writes
+    // its shard prefix and the header there, so the buffer goes out without another copy.
+    pub headroom: usize,
 }
 
 // See the video send thread.
@@ -133,8 +136,22 @@ static PACKET_BUFFER_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 const PACKET_BUFFER_POOL_MAX_COUNT: usize = 16384;
 const PACKET_BUFFER_POOL_MAX_BYTES: usize = 64 << 20;
 
-// Copies each slice into a buffer from the pool (or a new one).
-pub fn pooled_packet_buffers<'a>(slices: impl ExactSizeIterator<Item = &'a [u8]>) -> Vec<Vec<u8>> {
+// What the socket puts in front of a video packet's data: the shard prefix and the header.
+pub fn video_packet_headroom() -> usize {
+    alvr_sockets::SHARD_PREFIX_SIZE
+        + bincode::serialized_size(&VideoPacketHeader {
+            timestamp: Duration::ZERO,
+            is_idr: true,
+        })
+        .unwrap_or(13) as usize
+}
+
+// Copies each slice into a buffer from the pool (or a new one), behind `headroom` free bytes
+// (video_packet_headroom()).
+pub fn pooled_packet_buffers<'a>(
+    slices: impl ExactSizeIterator<Item = &'a [u8]>,
+    headroom: usize,
+) -> Vec<Vec<u8>> {
     let mut buffers = {
         let mut pool = PACKET_BUFFER_POOL.lock();
         let keep = pool.len().saturating_sub(slices.len());
@@ -143,9 +160,40 @@ pub fn pooled_packet_buffers<'a>(slices: impl ExactSizeIterator<Item = &'a [u8]>
     buffers.resize_with(slices.len(), Vec::new);
     for (buffer, slice) in buffers.iter_mut().zip(slices) {
         buffer.clear();
+        buffer.resize(headroom, 0);
         buffer.extend_from_slice(slice);
     }
     buffers
+}
+
+// The socket's buffer for a video packet: the packet's own, its headroom taking the shard prefix
+// and the header, or else a copy of its data into one of the sender's (`copied` keeps the packet's
+// buffer for the pool). `own` counts the first kind, whose buffers go back to the pool once sent
+// (StreamSender::take_used_buffers).
+fn video_socket_buffer(
+    video_sender: &mut alvr_sockets::StreamSender<VideoPacketHeader>,
+    packet: VideoPacket,
+    own: &mut usize,
+    copied: &mut Vec<Vec<u8>>,
+) -> alvr_sockets::Buffer<VideoPacketHeader> {
+    let VideoPacket {
+        header,
+        payload,
+        headroom,
+    } = packet;
+    match video_sender.buffer_in_place(&header, payload, headroom) {
+        Ok(buffer) => {
+            *own += 1;
+            buffer
+        }
+        Err(payload) => {
+            let data = &payload[headroom.min(payload.len())..];
+            let mut buffer = video_sender.get_buffer(&header).unwrap();
+            buffer.get_range_mut(0, data.len()).copy_from_slice(data);
+            copied.push(payload);
+            buffer
+        }
+    }
 }
 
 fn recycle_packet_buffers(buffers: Vec<Vec<u8>>) {
@@ -345,26 +393,60 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
         pyrowave_chroma_444: settings.video.encoder_config.pyrowave.chroma_444,
         pyrowave_intermediate_16bit: settings.video.encoder_config.pyrowave.intermediate_16bit,
         pyrowave_high_priority_queue: settings.video.encoder_config.pyrowave.high_priority_queue,
-        pyrowave_motion_vectors: settings.video.encoder_config.pyrowave.motion_vectors,
-        pyrowave_motion_choice: settings.video.encoder_config.pyrowave.motion_choice,
-        pyrowave_motion_vectors_level: settings.video.encoder_config.pyrowave.motion_vectors_level.clone() as u32,
+        // Video → Frame interpolation (the motion vectors, for every codec NVENC or PyroWave encodes).
+        pyrowave_motion_vectors: settings.video.frame_interpolation.motion_vectors,
+        pyrowave_motion_choice: settings.video.frame_interpolation.motion_choice,
+        pyrowave_motion_choice_edges: settings.video.frame_interpolation.motion_choice_edges,
+        pyrowave_motion_choice_rigid_text: settings.video.frame_interpolation.motion_choice_rigid_text,
+        pyrowave_frame_generation: match settings.video.frame_interpolation.frame_generation {
+            alvr_session::FrameGeneration::Off => 1,
+            alvr_session::FrameGeneration::X2 => 2,
+            alvr_session::FrameGeneration::X3 => 3,
+        },
+        pyrowave_motion_choice_per_generated_frame: settings
+            .video
+            .frame_interpolation
+            .motion_choice_per_generated_frame,
+        pyrowave_motion_vectors_cut_percent: settings.video.frame_interpolation.motion_vectors_cut_threshold,
+        pyrowave_motion_vectors_level: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_level
+            .clone() as u32,
         pyrowave_motion_vectors_both_directions: settings
             .video
-            .encoder_config
-            .pyrowave
+            .frame_interpolation
             .motion_vectors_both_directions,
         pyrowave_motion_vectors_quarter_resolution: settings
             .video
-            .encoder_config
-            .pyrowave
+            .frame_interpolation
             .motion_vectors_quarter_resolution,
-        pyrowave_motion_vectors_grid: settings.video.encoder_config.pyrowave.motion_vectors_grid.clone() as u32,
+        pyrowave_motion_vectors_grid: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_grid
+            .clone() as u32,
         pyrowave_motion_vectors_neighbourhood_check: settings
             .video
-            .encoder_config
-            .pyrowave
+            .frame_interpolation
             .motion_vectors_neighbourhood_check,
-        pyrowave_motion_vectors_pattern_check: settings.video.encoder_config.pyrowave.motion_vectors_pattern_check,
+        pyrowave_motion_vectors_pattern_check: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_pattern_check,
+        pyrowave_motion_vectors_follow_surroundings: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_follow_surroundings,
+        pyrowave_motion_vectors_from_game: settings.video.frame_interpolation.motion_vectors_from_game,
+        pyrowave_motion_vectors_compensate_rotation: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_compensate_rotation,
+        pyrowave_motion_vectors_rotation_hints: settings
+            .video
+            .frame_interpolation
+            .motion_vectors_rotation_hints,
         controllers_enabled,
         controller_is_tracker,
         body_tracking_vive_enabled,
@@ -798,11 +880,34 @@ fn connection_pipeline(
         streaming_caps.default_view_resolution,
     );
 
+    // The headset's own view size and the emulated one, for the games' resolution overrides
+    // (their factors are of the headset's own size, as under Video): ALVR-Host and ALVR Home
+    // read it (headset_view.json next to session.json).
+    if let Some(layout) = FILESYSTEM_LAYOUT.get() {
+        let native = streaming_caps.default_view_resolution;
+        let text = format!(
+            "{{\n  \"native_width\": {},\n  \"native_height\": {},\n  \"emulated_width\": {},\n  \"emulated_height\": {}\n}}\n",
+            native.x, native.y, target_view_resolution.x, target_view_resolution.y
+        );
+        if let Err(e) = std::fs::write(layout.session().with_file_name("headset_view.json"), text) {
+            warn!("Cannot write headset_view.json: {e}");
+        }
+    }
+
+    // Preferred FPS is what the headset shows; with Frame interpolation -> "Frame generation"
+    // SteamVR and the game run at half or a third of it and the headset generates the rest
+    // (45 or 30 fps shown at 90 Hz).
+    let preferred_fps = initial_settings.video.preferred_fps
+        / match initial_settings.video.frame_interpolation.frame_generation {
+            alvr_session::FrameGeneration::Off => 1.0,
+            alvr_session::FrameGeneration::X2 => 2.0,
+            alvr_session::FrameGeneration::X3 => 3.0,
+        };
     let fps = {
         let mut best_match = 0_f32;
         let mut min_diff = f32::MAX;
         for rate in &streaming_caps.supported_refresh_rates {
-            let diff = (*rate - initial_settings.video.preferred_fps).abs();
+            let diff = (*rate - preferred_fps).abs();
             if diff < min_diff {
                 best_match = *rate;
                 min_diff = diff;
@@ -811,10 +916,7 @@ fn connection_pipeline(
         best_match
     };
 
-    if !streaming_caps
-        .supported_refresh_rates
-        .contains(&initial_settings.video.preferred_fps)
-    {
+    if !streaming_caps.supported_refresh_rates.contains(&preferred_fps) {
         warn!("Chosen refresh rate not supported. Using {fps}Hz");
     }
 
@@ -1095,32 +1197,32 @@ fn connection_pipeline(
             let mut last_frame_timestamp = None;
 
             // The motion packets queued ahead (ConnectionContext::video_priority_queue), sent now.
-            let send_priority = |video_sender: &mut alvr_sockets::StreamSender<VideoPacketHeader>| {
-                loop {
-                    // Not in the loop condition: its lock would be held while sending.
-                    let next = ctx.video_priority_queue.lock().pop_front();
-                    let Some(piece) = next else { break };
-                    let mut bytes = 0;
-                    let mut buffers = Vec::with_capacity(piece.len());
-                    let mut payloads = Vec::with_capacity(piece.len());
-                    for VideoPacket { header, payload } in piece {
-                        let mut buffer = video_sender.get_buffer(&header).unwrap();
-                        buffer
-                            .get_range_mut(0, payload.len())
-                            .copy_from_slice(&payload);
-                        buffers.push(buffer);
-                        bytes += payload.len();
-                        payloads.push(payload);
+            let send_priority =
+                |video_sender: &mut alvr_sockets::StreamSender<VideoPacketHeader>| {
+                    loop {
+                        // Not in the loop condition: its lock would be held while sending.
+                        let next = ctx.video_priority_queue.lock().pop_front();
+                        let Some(piece) = next else { break };
+                        let mut bytes = 0;
+                        let mut buffers = Vec::with_capacity(piece.len());
+                        let mut payloads = Vec::new();
+                        let mut own = 0;
+                        for packet in piece {
+                            let buffer =
+                                video_socket_buffer(video_sender, packet, &mut own, &mut payloads);
+                            bytes += buffer.len();
+                            buffers.push(buffer);
+                        }
+                        let started = Instant::now();
+                        video_sender.send_many(buffers).ok();
+                        video_send_stats::sent(bytes, started.elapsed());
+                        video_send_stats::sent_ahead(
+                            video_send_stats::QUEUED.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        recycle_packet_buffers(video_sender.take_used_buffers(own));
+                        recycle_packet_buffers(payloads);
                     }
-                    let started = Instant::now();
-                    video_sender.send_many(buffers).ok();
-                    video_send_stats::sent(bytes, started.elapsed());
-                    video_send_stats::sent_ahead(
-                        video_send_stats::QUEUED.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                    recycle_packet_buffers(payloads);
-                }
-            };
+                };
 
             let mut segmentation_reported = false;
             while is_streaming(&client_hostname) {
@@ -1149,21 +1251,22 @@ fn connection_pipeline(
                 // first datagram of a multi-MB frame leaves after one chunk's copy rather than the
                 // whole frame's. Within a chunk, segmented sends still span packets.
                 let mut buffers = Vec::with_capacity(packets.len());
-                let mut payloads = Vec::with_capacity(packets.len());
+                // Packets whose data was copied (no headroom: H.264/HEVC/AV1), for the pool.
+                let mut payloads = Vec::new();
+                // Packets sent in their own buffers in the current chunk.
+                let mut own = 0;
                 let mut chunk_bytes = 0;
-                for VideoPacket { header, payload } in packets {
-                    let mut buffer = video_sender.get_buffer(&header).unwrap();
-                    // todo: make encoder write to socket buffers directly to avoid copy
-                    buffer
-                        .get_range_mut(0, payload.len())
-                        .copy_from_slice(&payload);
+                for packet in packets {
+                    let buffer =
+                        video_socket_buffer(&mut video_sender, packet, &mut own, &mut payloads);
+                    chunk_bytes += buffer.len();
                     buffers.push(buffer);
-                    chunk_bytes += payload.len();
-                    payloads.push(payload);
                     if chunk_bytes >= VIDEO_SEND_CHUNK_BYTES {
                         let started = Instant::now();
                         video_sender.send_many(buffers.drain(..)).ok();
                         video_send_stats::sent(chunk_bytes, started.elapsed());
+                        recycle_packet_buffers(video_sender.take_used_buffers(own));
+                        own = 0;
                         chunk_bytes = 0;
                         send_priority(&mut video_sender);
                     }
@@ -1171,6 +1274,7 @@ fn connection_pipeline(
                 let started = Instant::now();
                 video_sender.send_many(buffers).ok();
                 video_send_stats::sent(chunk_bytes, started.elapsed());
+                recycle_packet_buffers(video_sender.take_used_buffers(own));
                 recycle_packet_buffers(payloads);
                 send_priority(&mut video_sender);
 

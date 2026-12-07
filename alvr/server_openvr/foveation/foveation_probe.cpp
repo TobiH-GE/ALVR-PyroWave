@@ -68,7 +68,7 @@ uint64_t StartAfter() {
 bool Has4x4() {
     for (const auto& row : g_params.rate[0]) {
         for (uint8_t r : row) {
-            if (AlvrFoveationRateX(r) >= 4 && AlvrFoveationRateY(r) >= 4) {
+            if (r != ALVR_RATE_CULL && AlvrFoveationRateX(r) >= 4 && AlvrFoveationRateY(r) >= 4) {
                 return true;
             }
         }
@@ -244,7 +244,8 @@ void ProbePoints(uint32_t width, uint32_t height, std::vector<ProbePoint>& point
             const int cy = std::clamp(int(v * ALVR_FOVEATION_GRID), 0, ALVR_FOVEATION_GRID - 1);
             const uint8_t rate = g_params.rate[0][cy][cx];
             ProbePoint p;
-            p.coarse = AlvrFoveationRateX(rate) >= 4 && AlvrFoveationRateY(rate) >= 4;
+            // (Not on the edges left out entirely: nothing to compare there.)
+            p.coarse = rate != ALVR_RATE_CULL && AlvrFoveationRateX(rate) >= 4 && AlvrFoveationRateY(rate) >= 4;
             p.fine = rate == ALVR_RATE_1X1;
             if (!p.coarse && !p.fine) {
                 continue;

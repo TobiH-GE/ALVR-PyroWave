@@ -26,4 +26,16 @@ void Shutdown();
 // rate grid of both eyes (rates[eye][y][x], AlvrFoveationRate), so that the frame render darkens
 // the coarser zones in the stream and they can be seen in the headset.
 bool Preview(uint8_t (&rates)[2][128][128]);
+// Upscaling (after vrperfkit): the game renders smaller (the DLL lowers its render size, or
+// SteamVR's per-application resolution does), and the frame render scales its eyes back up.
+enum UpscaleMethod { UpscaleFsr = 0, UpscaleNis = 1, UpscaleCas = 2 };
+struct Upscaling {
+    bool enabled = false;
+    int method = UpscaleFsr;
+    float renderScale = 1.f; // per axis, what the DLL gives the game
+    float sharpness = 0.7f;  // 0..1
+    float radius = 0.6f;     // the area upscaled with the method, the rest bilinear: of the eye's height
+};
+// The scene application's.
+Upscaling CurrentUpscaling();
 }
