@@ -198,6 +198,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 static const char kRefine[] = ALVR_CHOICE_PARAMS R"(
 Texture2D<float4> costs : register(t0);
 Texture2D<uint> memory : register(t1);
+// The vectors as uploaded; .a: the cell's vector is a plane's motion (PlaneMotion).
+Texture2D<float4> upload : register(t2);
 RWTexture2D<uint> choice : register(u0);
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -245,6 +247,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             best = c.g;
         }
         if ((flags & 8u) != 0 && c.b < best) res = 2;
+    }
+    // Where the block keeps the field and its cell's vector is a plane's motion (setting "Motion
+    // vectors: planes from stereo depth"): 3, which tells the headset to take the vector as it is,
+    // without its median and dead zone (the plane's motion is exact; a small one is real parallax).
+    if (res == 0) {
+        uint uw, uh;
+        upload.GetDimensions(uw, uh);
+        const uint2 cell = min(uint2(float2(id.xy) * block / cellPixels), uint2(uw - 1, uh - 1));
+        if (upload[cell].a > 0.5) res = 3;
     }
     choice[id.xy] = res;
 }

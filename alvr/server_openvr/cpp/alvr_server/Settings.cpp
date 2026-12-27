@@ -91,6 +91,14 @@ void Settings::Load() {
         m_pyroWaveChroma444 = config.get("pyrowave_chroma_444").get<bool>();
         m_pyroWaveIntermediate16Bit = config.get("pyrowave_intermediate_16bit").get<bool>();
         m_pyroWaveHighPriorityQueue = config.get("pyrowave_high_priority_queue").get<bool>();
+        m_pyroWaveQualityThreshold
+            = (uint32_t)config.get("pyrowave_quality_threshold").get<int64_t>();
+        m_pyroWaveHeadsetWeights = config.get("pyrowave_headset_weights").get<bool>();
+        m_serverFrameGeneration = (uint32_t)config.get("server_frame_generation").get<int64_t>();
+        m_serverFrameGenerationRate = (float)config.get("server_frame_generation_rate").get<double>();
+        m_serverFrameGenerationMethod = (uint32_t)config.get("server_frame_generation_method").get<int64_t>();
+        m_serverFrameGenerationChoice = config.get("server_frame_generation_choice").get<bool>();
+        m_serverFrameGenerationGameView = config.get("server_frame_generation_game_view").get<bool>();
         m_pyroWaveMotionVectors = config.get("pyrowave_motion_vectors").get<bool>();
         m_pyroWaveMotionChoice = config.get("pyrowave_motion_choice").get<bool>();
         m_pyroWaveMotionChoiceEdges = config.get("pyrowave_motion_choice_edges").get<bool>();
@@ -108,6 +116,8 @@ void Settings::Load() {
         m_pyroWaveMotionFromGame = config.get("pyrowave_motion_vectors_from_game").get<bool>();
         m_pyroWaveMotionCompensateRotation = config.get("pyrowave_motion_vectors_compensate_rotation").get<bool>();
         m_pyroWaveMotionRotationHints = config.get("pyrowave_motion_vectors_rotation_hints").get<bool>();
+        m_pyroWaveMotionPlanes = config.get("pyrowave_motion_vectors_planes").get<bool>();
+        m_pyroWaveHudMask = config.get("pyrowave_hud_mask_from_game").get<bool>();
 
         m_nvencTuningPreset = (uint32_t)config.get("nvenc_tuning_preset").get<int64_t>();
         m_nvencMultiPass = (uint32_t)config.get("nvenc_multi_pass").get<int64_t>();

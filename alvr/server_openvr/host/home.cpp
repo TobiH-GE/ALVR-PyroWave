@@ -39,6 +39,7 @@
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "user32.lib") // the PC's mouse, driven by a pointer on a monitor's picture
 
 using Microsoft::WRL::ComPtr;
 
@@ -427,6 +428,28 @@ struct Home::Impl {
     int closing = -1;
     int pointing[2] = { -1, -1 }; // the window each pointer is on (or holds)
     bool gripDown[2] = {};
+    // The PC's mouse driven by a pointer on a monitor's picture (2026-12-25): where each pointer is
+    // on a picture this frame (Input), and the hand that has the mouse with the buttons it holds.
+    struct PicturePoint {
+        bool on = false;
+        int monitor = 0;
+        float u = 0, v = 0; // 0..1 across the picture
+    } picturePoint[2];
+    struct DesktopMouse {
+        int hand = -1;              // -1: no hand has the mouse
+        int monitor = 0;
+        bool left = false, right = false;
+        float wheel = 0;            // wheel units not sent yet
+        ULONGLONG last = 0;         // the last frame (the wheel's time step)
+        bool haveFiltered = false;
+        float fx = 0, fy = 0;       // the smoothed cursor position (desktop pixels)
+        LONG pressX = 0, pressY = 0; // where the trigger went down (the click stays there a moment)
+        ULONGLONG pressTime = 0;
+        ULONGLONG offSince = 0;     // when the hand's pointer left the picture (0: on it)
+        RECT rect = {};             // the monitor's place on the desktop (physical pixels)
+        int rectMonitor = 0;
+        ULONGLONG rectTime = 0;
+    } mouse;
 
     // The game database (home\games.json), only changed on Home's thread; searches run on a
     // thread of their own and hand their finds over (pending*).
@@ -2414,6 +2437,195 @@ struct Home::Impl {
         y = { 0, 1, 0 };
     }
 
+    // --- The PC's mouse, driven by a pointer on a monitor's picture ---
+    // The pointer is the mouse pointer: where its ray meets the picture, the cursor goes; the
+    // trigger is the left button, the grip the right one, the stick up / down the wheel. A hand
+    // takes the mouse when it comes onto a picture and no other hand holds a button there (or it
+    // presses one); the buttons are let go when it leaves, the controller goes away or a game starts.
+
+    // Monitor `number`'s place on the desktop in physical pixels (looked up again every 2 s; the
+    // thread is made per-monitor DPI aware for it, like the desktop duplication's picture).
+    bool DesktopRect(int number, RECT& rect) {
+        const ULONGLONG now = GetTickCount64();
+        if (mouse.rectMonitor == number && now - mouse.rectTime < 2000) {
+            rect = mouse.rect;
+            return true;
+        }
+        std::wstring device;
+        for (const HomeMonitor& monitor : monitorList.Monitors()) {
+            if (monitor.number == number) {
+                device = monitor.device;
+            }
+        }
+        if (device.empty()) {
+            return false;
+        }
+        struct Find {
+            const std::wstring* device;
+            RECT rect;
+            bool found;
+        } find = { &device, {}, false };
+        const DPI_AWARENESS_CONTEXT old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        EnumDisplayMonitors(
+            nullptr, nullptr,
+            [](HMONITOR handle, HDC, LPRECT, LPARAM param) -> BOOL {
+                Find* f = reinterpret_cast<Find*>(param);
+                MONITORINFOEXW info = {};
+                info.cbSize = sizeof(info);
+                if (GetMonitorInfoW(handle, &info) && _wcsicmp(info.szDevice, f->device->c_str()) == 0) {
+                    f->rect = info.rcMonitor;
+                    f->found = true;
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&find));
+        if (old) {
+            SetThreadDpiAwarenessContext(old);
+        }
+        if (!find.found || find.rect.right <= find.rect.left || find.rect.bottom <= find.rect.top) {
+            return false;
+        }
+        mouse.rect = find.rect;
+        mouse.rectMonitor = number;
+        mouse.rectTime = now;
+        rect = find.rect;
+        return true;
+    }
+
+    static void SendMouse(DWORD flags, DWORD data = 0) {
+        INPUT input = {};
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = flags;
+        input.mi.mouseData = data;
+        SendInput(1, &input, sizeof(input));
+    }
+
+    // Lets go of the buttons the pointer holds and gives the mouse back.
+    void ReleaseMouse() {
+        if (mouse.left) {
+            SendMouse(MOUSEEVENTF_LEFTUP);
+        }
+        if (mouse.right) {
+            SendMouse(MOUSEEVENTF_RIGHTUP);
+        }
+        if (mouse.hand >= 0 && log) {
+            log("home: the pointer gives the mouse back");
+        }
+        mouse.left = mouse.right = false;
+        mouse.hand = -1;
+        mouse.wheel = 0;
+        mouse.haveFiltered = false;
+        mouse.offSince = 0;
+    }
+
+    // Once per frame, after the windows' input (picturePoint filled by Input).
+    void UpdateDesktopMouse(const HomeController controllers[2], const bool pressed[2], const bool gripped[2]) {
+        const ULONGLONG now = GetTickCount64();
+        const float dt = mouse.last ? std::min(0.1f, (now - mouse.last) / 1000.0f) : 0.0f;
+        mouse.last = now;
+        // The hand that has it: kept while it is on a picture or holds a button, and for a moment
+        // after its pointer left the picture (at the edge the ray wanders out and back in; the
+        // first live test gave the mouse back and took it again three times in 0.4 s there).
+        constexpr ULONGLONG kLeaveGraceMs = 200;
+        if (mouse.hand >= 0) {
+            const int h = mouse.hand;
+            const bool holding = mouse.left || mouse.right;
+            if (picturePoint[h].on) {
+                mouse.offSince = 0;
+            } else if (mouse.offSince == 0) {
+                mouse.offSince = now;
+            }
+            const bool gone = !picturePoint[h].on && !holding && now - mouse.offSince >= kLeaveGraceMs;
+            if (!controllers[h].active || gone || (picturePoint[h].on && picturePoint[h].monitor != mouse.monitor && !holding)) {
+                ReleaseMouse();
+            }
+        }
+        for (int hand = 0; hand < 2; hand++) {
+            if (!picturePoint[hand].on || hand == mouse.hand) {
+                continue;
+            }
+            const bool ownerHolds = mouse.hand >= 0 && (mouse.left || mouse.right);
+            const bool ownerAway = mouse.hand < 0 || !picturePoint[mouse.hand].on;
+            if (!ownerHolds && (ownerAway || pressed[hand] || gripped[hand])) {
+                ReleaseMouse();
+                mouse.hand = hand;
+                mouse.monitor = picturePoint[hand].monitor;
+                if (log) {
+                    log("home: the %s pointer drives the mouse on monitor %d", hand == 0 ? "left" : "right", mouse.monitor);
+                }
+            }
+        }
+        if (mouse.hand < 0) {
+            return;
+        }
+        const int h = mouse.hand;
+        const PicturePoint& p = picturePoint[h];
+        RECT rect;
+        if (p.on && DesktopRect(mouse.monitor, rect)) {
+            const float w = float(rect.right - rect.left), hgt = float(rect.bottom - rect.top);
+            const float rx = rect.left + std::clamp(p.u, 0.0f, 0.9999f) * w;
+            const float ry = rect.top + std::clamp(p.v, 0.0f, 0.9999f) * hgt;
+            // Smoothed against the hand's tremor (a pixel on the picture is ~1 mm at arm's length):
+            // small moves follow slowly, big ones at once.
+            if (!mouse.haveFiltered) {
+                mouse.fx = rx;
+                mouse.fy = ry;
+                mouse.haveFiltered = true;
+            } else {
+                const float dx = rx - mouse.fx, dy = ry - mouse.fy;
+                const float a = std::clamp(std::sqrt(dx * dx + dy * dy) / 12.0f, 0.2f, 1.0f);
+                mouse.fx += dx * a;
+                mouse.fy += dy * a;
+            }
+            LONG x = LONG(std::lround(mouse.fx)), y = LONG(std::lround(mouse.fy));
+            // Pulling the trigger tips the controller: the click stays where it started for a
+            // moment, unless the pointer clearly moves on (a drag).
+            if (mouse.left && now - mouse.pressTime < 250 && std::abs(x - mouse.pressX) < 16 && std::abs(y - mouse.pressY) < 16) {
+                x = mouse.pressX;
+                y = mouse.pressY;
+            }
+            const DPI_AWARENESS_CONTEXT old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            SetCursorPos(x, y);
+            if (old) {
+                SetThreadDpiAwarenessContext(old);
+            }
+            if (pressed[h] && !mouse.left) {
+                mouse.pressX = x;
+                mouse.pressY = y;
+                mouse.pressTime = now;
+                SendMouse(MOUSEEVENTF_LEFTDOWN);
+                mouse.left = true;
+            }
+            if (gripped[h] && !mouse.right) {
+                SendMouse(MOUSEEVENTF_RIGHTDOWN);
+                mouse.right = true;
+            }
+        }
+        if (mouse.left && !triggerDown[h]) {
+            SendMouse(MOUSEEVENTF_LEFTUP);
+            mouse.left = false;
+        }
+        if (mouse.right && !gripDown[h]) {
+            SendMouse(MOUSEEVENTF_RIGHTUP);
+            mouse.right = false;
+        }
+        // The stick up / down: the wheel, up to 6 notches a second (sent in small steps, which
+        // Windows passes on as precise scrolling).
+        const float stickY = controllers[h].thumbstick[1];
+        if (p.on && std::abs(stickY) > 0.25f) {
+            const float speed = (std::abs(stickY) - 0.25f) / 0.75f * 6.0f * WHEEL_DELTA;
+            mouse.wheel += (stickY > 0 ? speed : -speed) * dt;
+            const int units = int(mouse.wheel);
+            if (units != 0) {
+                SendMouse(MOUSEEVENTF_WHEEL, DWORD(units));
+                mouse.wheel -= float(units);
+            }
+        } else {
+            mouse.wheel = 0;
+        }
+    }
+
     // The window a pointer is on: the nearest it hits (a hand holding something stays on its window).
     void FindTargets(const HomeController controllers[2]) {
         for (int hand = 0; hand < 2; hand++) {
@@ -2455,6 +2667,18 @@ struct Home::Impl {
             const bool onWall = mine && c.active && HitWall(c, hand, point, px, py);
             if (onWall) {
                 hit = HitAt(px, py);
+            }
+            // On the monitor's picture (nothing else there to click, no handle held): this pointer
+            // may drive the PC's mouse (UpdateDesktopMouse, after all windows).
+            if (onWall && hit == HitNone && monitorShown != 0 && grab[hand].kind == HitNone && dragging[hand] == HitNone
+                && dragOut[hand].window < 0) {
+                const Rect area = MonitorArea();
+                if (area.Contains(px, py) && area.right > area.left && area.bottom > area.top) {
+                    picturePoint[hand].on = true;
+                    picturePoint[hand].monitor = monitorShown;
+                    picturePoint[hand].u = (px - area.left) / (area.right - area.left);
+                    picturePoint[hand].v = (py - area.top) / (area.bottom - area.top);
+                }
             }
             if (hit != hover[hand]) {
                 if (hit != HitNone) {
@@ -2740,6 +2964,7 @@ bool Home::Impl::Load() {
 }
 
 void Home::Impl::Unload() {
+    ReleaseMouse(); // a game starts: no button stays down
     roundCaps.Reset();
     grab[0] = grab[1] = {};
     dragOut[0] = dragOut[1] = {};
@@ -3040,6 +3265,7 @@ void Home::Draw(const HomeView& view, const HomeController controllers[2], ID3D1
         clicked[hand] = c.active && c.thumbstickClick && !s.stickClickDown[hand];
         s.stickClickDown[hand] = c.active && c.thumbstickClick;
     }
+    s.picturePoint[0] = s.picturePoint[1] = {};
     if (s.testPicture) {
         // The test picture: a trigger ends it, nothing else takes input.
         if (pressed[0] || pressed[1]) {
@@ -3055,6 +3281,7 @@ void Home::Draw(const HomeView& view, const HomeController controllers[2], ID3D1
         s.Keep();
     }
     }
+    s.UpdateDesktopMouse(controllers, pressed, gripped); // after all windows' Input (picturePoint)
     s.UpdateDragOut(view, controllers);
     s.OpenAndClose(view);
     // The stick's click pointing at no window: the first one in front of you.

@@ -111,6 +111,20 @@ void WriteHost(F fill) {
 }
 
 // A consistent copy of the runtime's last frame.
+// The HUD key of the frame being submitted, for the driver in this process (GameHudShared.h in the
+// streamer: ALVR_HOST_HUD_KEY_NAME, one uint64_t).
+void SetFrameHudKey(uint64_t key) {
+    static volatile uint64_t* view = [] {
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(uint64_t),
+                                            L"Local\\ALVR_HostFrameHudKey");
+        return mapping ? static_cast<volatile uint64_t*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(uint64_t)))
+                       : nullptr;
+    }();
+    if (view != nullptr) {
+        *view = key;
+    }
+}
+
 bool ReadFrame(AlvrXrFrame& out) {
     const AlvrXrFrame& f = g_xr.shared->frame;
     for (int attempt = 0; attempt < 100; attempt++) {
@@ -740,7 +754,8 @@ public:
 // --- The compositor: the OpenXR runtime's frames, or a test image while none come ---
 
 // Draws a rectangle of a source texture over a whole render target. When the sizes match, every
-// target pixel samples a source texel centre, so the picture goes through unchanged.
+// target pixel samples a source texel centre, so the picture goes through unchanged. The app's alpha
+// goes along: it may hold where the game's HUD is (the driver's HudMask); nothing is blended with it.
 const char kBlitShader[] = R"(
 cbuffer Rect : register(b0) { float2 offset; float2 scale; };
 Texture2DArray source : register(t0);
@@ -753,7 +768,7 @@ V vs(uint id : SV_VertexID) {
     o.uv = offset + q * scale;
     return o;
 }
-float4 ps(V i) : SV_Target { return float4(source.Sample(linearClamp, float3(i.uv, 0)).rgb, 1); }
+float4 ps(V i) : SV_Target { return source.Sample(linearClamp, float3(i.uv, 0)); }
 )";
 
 // The app's quad and cylinder layers (menus, loading screens), drawn per eye with the pose and
@@ -1441,6 +1456,10 @@ bool CompositeFrame(Compositor& c) {
         layer[eye].mHmdPose = m;
         for (int k = 0; k < 4; k++) layer[eye].mProjection.m[k][k] = 1.0f;
     }
+    // The frame's HUD key for the driver (it reads it in SubmitLayer, on this thread): the game's
+    // Submit number alvr_foveation.dll gave the frame, handed on by the runtime; 0 for the host's
+    // own pictures.
+    SetFrameHudKey(runtime ? c.frame.hudKey : 0);
     c.direct->SubmitLayer(layer);
     c.direct->Present(c.syncHandle);
     c.direct->PostPresent();
@@ -1765,6 +1784,21 @@ int wmain() {
                     h.lensMask = lens;
                     h.lensRadius = radius;
                 });
+            }
+        }
+        // The headset's rate can change after its activation: the driver starts with the rate of the
+        // stream before and learns the new one when the headset connects. With the old one the runtime
+        // told the game a display time two wrong periods ahead (20 ms too far in the first 2x stream
+        // after a 3x one), and the wait for its frame was as wrong (2026-12-26).
+        if (g_compositor.display && g_xr.shared) {
+            const float rate = g_properties.GetFloat(g_properties.TrackedDeviceToPropertyContainer(0), vr::Prop_DisplayFrequency_Float, 0.0f);
+            const float before = g_xr.shared->host.displayRate;
+            if (rate > 0 && rate != before) {
+                WriteHost([&](AlvrXrHost& h) {
+                    h.displayRate = rate;
+                    h.vsyncPeriod = 1.0 / rate;
+                });
+                Log("headset for OpenXR: now %.1f Hz (was %.1f Hz)", rate, before);
             }
         }
         ForwardHaptics();

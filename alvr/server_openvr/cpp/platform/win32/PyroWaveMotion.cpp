@@ -27,6 +27,13 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+// The motion choice and what it needs: Client frame interpolation's settings, or server frame
+// interpolation's "Use motion choice" (made here for the streamer's own in-betweens).
+bool ChoiceOn() { return Settings::Instance().m_pyroWaveMotionChoice || Settings::Instance().ServerChoice(); }
+bool ChoiceEdgesOn() { return Settings::Instance().m_pyroWaveMotionChoiceEdges || Settings::Instance().ServerChoice(); }
+bool ChoiceRigidTextOn() { return Settings::Instance().m_pyroWaveMotionChoiceRigidText || Settings::Instance().ServerChoice(); }
+bool SurroundingsOn() { return Settings::Instance().m_pyroWaveMotionSurroundings || Settings::Instance().ServerChoice(); }
+
 double NowMs() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
@@ -79,6 +86,7 @@ std::mutex g_choiceMutex;
 std::shared_ptr<PoseHistory> g_poseHistory;
 float g_tangents[2][4] = {};
 bool g_haveTangents = false;
+float g_ipd = 0.063f;
 float g_layerBounds[2][4] = { { 0, 0, 1, 1 }, { 0, 0, 1, 1 } };
 uint32_t g_layerSize[2] = {};
 bool g_haveLayerBounds = false;
@@ -166,17 +174,26 @@ void QuatToMatrix(const float q[4], float m[9]) {
 
 // --- Compact rows (MotionVersion 2, MotionChoiceVersion 2; format in PyroWaveStripes.h) ---
 
-void PutVarint(std::vector<uint8_t>& out, int32_t value) {
+inline uint8_t* PutVarint(uint8_t* out, int32_t value) {
     uint32_t zigzag = (uint32_t(value) << 1) ^ uint32_t(value >> 31);
     while (zigzag >= 0x80) {
-        out.push_back(uint8_t(zigzag | 0x80));
+        *out++ = uint8_t(zigzag | 0x80);
         zigzag >>= 7;
     }
-    out.push_back(uint8_t(zigzag));
+    *out++ = uint8_t(zigzag);
+    return out;
 }
 
-// One row of vectors (int16 x, y per cell, already in steps of MotionStep).
+// One row of vectors (int16 x, y per cell, already in steps of MotionStep). Written through a plain
+// pointer: byte by byte into the vector it took 1.2-1.8 ms per frame, which the vectors waited for
+// (2026-12-27).
 void EncodeMotionRow(const int16_t* cells, int width, std::vector<uint8_t>& out) {
+    // At most 11 bytes per cell: the marker and two varints of up to 5.
+    thread_local std::vector<uint8_t> scratch;
+    if (scratch.size() < size_t(width) * 11) {
+        scratch.resize(size_t(width) * 11);
+    }
+    uint8_t* w = scratch.data();
     int32_t px = 0, py = 0; // the last reliable vector of the row, in steps
     for (int x = 0; x < width;) {
         const int16_t* c = cells + 2 * x;
@@ -185,7 +202,7 @@ void EncodeMotionRow(const int16_t* cells, int width, std::vector<uint8_t>& out)
             while (n < 64 && x + n < width && cells[2 * (x + n)] == PyroWaveStripes::MotionUnreliable) {
                 n++;
             }
-            out.push_back(uint8_t(n - 1));
+            *w++ = uint8_t(n - 1);
             x += n;
             continue;
         }
@@ -197,22 +214,23 @@ void EncodeMotionRow(const int16_t* cells, int width, std::vector<uint8_t>& out)
                    && cells[2 * (x + n) + 1] / PyroWaveStripes::MotionStep == py) {
                 n++;
             }
-            out.push_back(uint8_t(0x40 + n - 1));
+            *w++ = uint8_t(0x40 + n - 1);
             x += n;
             continue;
         }
         const int32_t dx = vx - px, dy = vy - py;
-        if (dx >= -4 && dx <= 3 && dy >= -4 && dy <= 3) {
-            out.push_back(uint8_t(0x80 | ((dx + 4) << 3) | (dy + 4)));
+        if (uint32_t(dx + 4) < 8 && uint32_t(dy + 4) < 8) {
+            *w++ = uint8_t(0x80 | ((dx + 4) << 3) | (dy + 4));
         } else {
-            out.push_back(0xc0);
-            PutVarint(out, dx);
-            PutVarint(out, dy);
+            *w++ = 0xc0;
+            w = PutVarint(w, dx);
+            w = PutVarint(w, dy);
         }
         px = vx;
         py = vy;
         x++;
     }
+    out.insert(out.end(), scratch.data(), w);
 }
 
 // One row of the motion choice (one value 0-2 per block).
@@ -284,6 +302,121 @@ void PyroWaveMotion::SetPoseHistory(std::shared_ptr<PoseHistory> poseHistory) {
     g_poseHistory = std::move(poseHistory);
 }
 
+uint64_t PyroWaveMotion::NearestPoseTimestamp(uint64_t timestampNs, uint64_t maxDistanceNs) {
+    std::shared_ptr<PoseHistory> history;
+    {
+        std::lock_guard<std::mutex> lock(g_choiceMutex);
+        history = g_poseHistory;
+    }
+    if (!history) {
+        return timestampNs;
+    }
+    return history->NearestTimestamp(timestampNs, maxDistanceNs).value_or(timestampNs);
+}
+
+std::optional<uint64_t> PyroWaveMotion::NearestPoseTimestampIfAny(uint64_t timestampNs, uint64_t maxDistanceNs) {
+    std::shared_ptr<PoseHistory> history;
+    {
+        std::lock_guard<std::mutex> lock(g_choiceMutex);
+        history = g_poseHistory;
+    }
+    if (!history) {
+        return std::nullopt;
+    }
+    return history->NearestTimestamp(timestampNs, maxDistanceNs);
+}
+
+bool PyroWaveMotion::MakeFieldNow(uint16_t stripeCount, size_t maxPacketBytes, double waitMs) {
+    std::vector<uint8_t> buffer;
+    std::vector<uint32_t> sizes;
+    if (!Collect(true, waitMs, stripeCount, maxPacketBytes, buffer, sizes)) {
+        return false;
+    }
+    StartChoice();
+    CollectHud(stripeCount, maxPacketBytes, buffer, sizes);
+    // DispatchChoice queued the field and the choice behind the flow (nothing to read back here).
+    const bool made = m_choicePending;
+    m_choicePending = false;
+    return made;
+}
+
+float PyroWaveMotion::RotationFraction(uint64_t olderNs, uint64_t atNs, uint64_t newerNs, float fallback) {
+    std::shared_ptr<PoseHistory> history;
+    {
+        std::lock_guard<std::mutex> lock(g_choiceMutex);
+        history = g_poseHistory;
+    }
+    if (!history) {
+        return fallback;
+    }
+    const auto older = history->GetPoseAt(olderNs), at = history->GetPoseAt(atNs), newer = history->GetPoseAt(newerNs);
+    if (!older || !at || !newer) {
+        return fallback;
+    }
+    // Rotation vectors (axis * angle) of older^-1 * b.
+    auto rotationVector = [&](const FfiQuat& b, double v[3]) {
+        const FfiQuat& a = older->motion.orientation;
+        const double ax = -a.x, ay = -a.y, az = -a.z, aw = a.w;
+        double x = aw * b.x + ax * b.w + ay * b.z - az * b.y;
+        double y = aw * b.y - ax * b.z + ay * b.w + az * b.x;
+        double z = aw * b.z + ax * b.y - ay * b.x + az * b.w;
+        double w = aw * b.w - ax * b.x - ay * b.y - az * b.z;
+        if (w < 0) {
+            x = -x; y = -y; z = -z; w = -w;
+        }
+        const double s = std::sqrt(x * x + y * y + z * z);
+        const double angle = 2.0 * std::atan2(s, w);
+        const double k = s > 1e-12 ? angle / s : 0.0;
+        v[0] = x * k; v[1] = y * k; v[2] = z * k;
+    };
+    double turn[3], here[3];
+    rotationVector(newer->motion.orientation, turn);
+    rotationVector(at->motion.orientation, here);
+    const double turn2 = turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2];
+    // Under 0.05 degrees: no turn to measure along.
+    if (turn2 < 8.7e-4 * 8.7e-4) {
+        return fallback;
+    }
+    const double f = (here[0] * turn[0] + here[1] * turn[1] + here[2] * turn[2]) / turn2;
+    return (float)std::clamp(f, -0.5, 1.5);
+}
+
+int PyroWaveMotion::PollField(uint16_t stripeCount, size_t maxPacketBytes, bool wait) {
+    if (!m_pending) {
+        return -1;
+    }
+    std::vector<uint8_t> buffer;
+    std::vector<uint32_t> sizes;
+    if (!Collect(wait, wait ? 30.0 : 0.0, stripeCount, maxPacketBytes, buffer, sizes)) {
+        // Still pending when not waited for and not done; otherwise given up.
+        return m_pending ? 0 : 2;
+    }
+    StartChoice();
+    CollectHud(stripeCount, maxPacketBytes, buffer, sizes);
+    const bool made = m_choicePending;
+    m_choicePending = false;
+    return made ? 1 : 2;
+}
+
+ID3D11Texture2D* PyroWaveMotion::ChoiceTexture(int n) const {
+    return n == 0 ? m_choice[m_choiceIndex].Get() : n == 1 && m_choicePendingCount == 2 ? m_choiceB[m_choiceIndex].Get() : nullptr;
+}
+
+int PyroWaveMotion::ChoiceBlock() { return kChoiceBlock; }
+
+bool PyroWaveMotion::PoseTimestampsBetween(uint64_t olderNs, uint64_t newerNs, std::vector<uint64_t>& out) {
+    std::shared_ptr<PoseHistory> history;
+    {
+        std::lock_guard<std::mutex> lock(g_choiceMutex);
+        history = g_poseHistory;
+    }
+    if (!history) {
+        return false;
+    }
+    out = history->TimestampsBetween(olderNs, newerNs);
+    return true;
+}
+
 void PyroWaveMotion::SetLayerBounds(const float bounds[2][4], uint32_t width, uint32_t height) {
     std::lock_guard<std::mutex> lock(g_choiceMutex);
     if (!g_haveLayerBounds || std::memcmp(g_layerBounds, bounds, sizeof(g_layerBounds)) != 0 || g_layerSize[0] != width
@@ -303,6 +436,13 @@ void PyroWaveMotion::SetViewTangents(const float left[4], const float right[4]) 
     std::memcpy(g_tangents[0], left, sizeof(g_tangents[0]));
     std::memcpy(g_tangents[1], right, sizeof(g_tangents[1]));
     g_haveTangents = true;
+}
+
+void PyroWaveMotion::SetIpd(float ipd) {
+    std::lock_guard<std::mutex> lock(g_choiceMutex);
+    if (ipd > 0.03f && ipd < 0.1f) {
+        g_ipd = ipd;
+    }
 }
 
 PyroWaveMotion::~PyroWaveMotion() { Release(); }
@@ -883,12 +1023,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     static const char kMedian[] = ALVR_FIELD_PARAMS R"(
 Texture2D<float2> filled : register(t0);
 Texture2D<float2> rotation : register(t1);
+// .a: the cell's vector is a plane's motion (PlaneMotion): taken as it is, no median, no dead zone.
+Texture2D<float4> upload : register(t2);
 RWTexture2D<float4> field : register(u0);
 [numthreads(16, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint w, h;
     field.GetDimensions(w, h);
     if (id.x >= w || id.y >= h) return;
+    if (upload[id.xy].a > 0.5) {
+        const float2 r = rotation[id.xy];
+        field[id.xy] = float4(filled[id.xy] - r, r);
+        return;
+    }
     const int eye = int(id.x) / cellsPerEye;
     const int x0 = eye * cellsPerEye, x1 = x0 + cellsPerEye - 1;
     float xs[9], ys[9];
@@ -1249,12 +1396,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         && build(kWarp, sizeof(kWarp) - 1, "WarpOlder", m_warpCs)
         && build(kAddRotation, sizeof(kAddRotation) - 1, "AddRotation", m_addRotationCs);
     const bool surroundingsShaderOk
-        = (Settings::Instance().m_pyroWaveMotionSurroundings || Settings::Instance().m_pyroWaveMotionChoiceRigidText)
+        = (SurroundingsOn() || ChoiceRigidTextOn())
         && build(kSurroundings, sizeof(kSurroundings) - 1, "Surroundings", m_surroundingsCs);
     const bool hintShaderOk = Settings::Instance().m_pyroWaveMotionRotationHints
         && build(kHint, sizeof(kHint) - 1, "RotationHint", m_hintCs);
     // Without them the choice is made as before, on the optical flow's input.
-    const bool edgeShadersOk = Settings::Instance().m_pyroWaveMotionChoice && Settings::Instance().m_pyroWaveMotionChoiceEdges
+    const bool edgeShadersOk = ChoiceOn() && ChoiceEdgesOn()
         && build(MotionChoiceShaders::kGrayHalf, sizeof(MotionChoiceShaders::kGrayHalf) - 1, "ChoiceGrayHalf", m_grayHalfCs)
         && build(MotionChoiceShaders::kPack, sizeof(MotionChoiceShaders::kPack) - 1, "ChoicePack", m_packCs)
         && build(MotionChoiceShaders::kSelect, sizeof(MotionChoiceShaders::kSelect) - 1, "ChoiceSelectEdges", m_selectEdgesCs)
@@ -1533,7 +1680,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // the GPU makes from them, the choice per block and its readback.
     m_blockWidth = width / kChoiceBlock;
     m_blockHeight = height / kChoiceBlock;
-    if (Settings::Instance().m_pyroWaveMotionChoice) {
+    if (ChoiceOn()) {
         D3D11_TEXTURE2D_DESC fd = {};
         fd.Width = (UINT)m_gridWidth;
         fd.Height = (UINT)m_gridHeight;
@@ -1642,8 +1789,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         // A choice per generated frame: frame generation 3x shows two in-betweens per frame.
         m_choiceCount = 1;
-        if (m_edgeChoice && Settings::Instance().m_pyroWaveFrameGeneration == 3
-            && Settings::Instance().m_pyroWaveMotionChoicePerFrame) {
+        // Server frame interpolation 3x: its two in-betweens per game frame the same way.
+        if (m_edgeChoice && ((Settings::Instance().m_pyroWaveFrameGeneration == 3
+            && Settings::Instance().m_pyroWaveMotionChoicePerFrame) || Settings::Instance().m_serverFrameGeneration == 3)) {
             if (makeRw(cd, m_choiceB[0], m_choiceSrvB[0], m_choiceViewB[0]) && makeRw(cd, m_choiceB[1], m_choiceSrvB[1], m_choiceViewB[1])
                 && SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &m_choiceStagingB))) {
                 m_choiceCount = 2;
@@ -1658,7 +1806,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             Info(
                 "PyroWave motion vectors: motion choice %s\n",
                 m_edgeChoice ? "with edges, at half resolution, with the blocks around and the choice before"
-                    : Settings::Instance().m_pyroWaveMotionChoiceEdges ? "on brightness only (cannot build the choice with edges)"
+                    : ChoiceEdgesOn() ? "on brightness only (cannot build the choice with edges)"
                     : "on brightness only (setting \"Motion choice: compare edges\" off)"
             );
         }
@@ -1689,7 +1837,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                 && (m_cellsCheckedUav || SUCCEEDED(device->CreateUnorderedAccessView(m_cellsChecked.Get(), nullptr, &m_cellsCheckedUav)))
                 && (m_cellsCheckedSrv || SUCCEEDED(device->CreateShaderResourceView(m_cellsChecked.Get(), nullptr, &m_cellsCheckedSrv)));
         };
-        if (Settings::Instance().m_pyroWaveMotionSurroundings || Settings::Instance().m_pyroWaveMotionChoiceRigidText) {
+        if (SurroundingsOn() || ChoiceRigidTextOn()) {
             D3D11_TEXTURE2D_DESC fd = {};
             fd.Width = (UINT)m_gridWidth;
             fd.Height = (UINT)m_gridHeight;
@@ -1708,20 +1856,20 @@ void main(uint3 id : SV_DispatchThreadID) {
                 && SUCCEEDED(device->CreateShaderResourceView(m_fit.Get(), nullptr, &m_fitSrv))
                 && SUCCEEDED(device->CreateUnorderedAccessView(m_fit.Get(), nullptr, &m_fitUav))
                 && SUCCEEDED(device->CreateBuffer(&pd, nullptr, &m_surroundingsParams));
-            m_surroundings = m_fitPass && Settings::Instance().m_pyroWaveMotionSurroundings;
-            m_rigidUnsure = m_fitPass && m_edgeChoice && Settings::Instance().m_pyroWaveMotionChoiceRigidText;
+            m_surroundings = m_fitPass && SurroundingsOn();
+            m_rigidUnsure = m_fitPass && m_edgeChoice && ChoiceRigidTextOn();
             if (m_fitPass) {
                 // The CPU makes the cells without it, so they would differ: not compared.
                 m_validateFrames = 0;
             }
-            if (Settings::Instance().m_pyroWaveMotionSurroundings) {
+            if (SurroundingsOn()) {
                 Info(
                     "PyroWave motion vectors: cells %s\n",
                     m_surroundings ? "follow the surface of their surroundings where the frames match better along it"
                         : "do not follow their surroundings' surface (needs \"Send motion choice\" and the cells on the GPU)"
                 );
             }
-            if (Settings::Instance().m_pyroWaveMotionChoiceRigidText) {
+            if (ChoiceRigidTextOn()) {
                 Info(
                     "PyroWave motion vectors: motion choice, text with an unsure vector %s\n",
                     m_rigidUnsure ? "stays rigid" : "not treated (needs \"Motion choice: compare edges\" and the cells on the GPU)"
@@ -1765,6 +1913,35 @@ void main(uint3 id : SV_DispatchThreadID) {
                 m_hints ? "given to the optical flow as hint" : "not hinted (needs \"Send motion choice\")", m_hintGrid
             );
         }
+        // Setting "Motion vectors: planes from stereo depth" (PlaneMotion): on the choice's half
+        // resolution gray, before the cells are read back.
+        m_plane.reset();
+        m_planeCells.clear();
+        if (Settings::Instance().m_pyroWaveMotionPlanes) {
+            auto plane = std::make_unique<PlaneMotion>();
+            const bool ok = rotationReady && m_edgeChoice && bothCells()
+                && plane->Initialize(device, context, width, height, m_gridWidth, m_gridHeight, m_cellPixels, m_eyeSizeRatio,
+                                     m_lutSize, m_lutView.Get(), m_linearSampler.Get());
+            if (ok) {
+                m_plane = std::move(plane);
+                m_planeCells.assign(size_t(m_gridWidth) * m_gridHeight, 0);
+                // The cells the CPU makes would not have the planes: not compared.
+                m_validateFrames = 0;
+            }
+            Info(
+                "PyroWave motion vectors: planes from stereo depth %s\n",
+                ok ? "on (near content moves by the head's motion at its depth)"
+                   : "off (needs \"Send motion choice\", \"Motion choice: compare edges\" and the cells on the GPU)"
+            );
+        }
+    }
+    m_hudMask.reset();
+    if (Settings::Instance().m_pyroWaveHudMask) {
+        m_hudMask = std::make_unique<HudMask>();
+        if (!m_hudMask->Initialize(device, context, width, height, m_cellPixels)) {
+            m_hudMask.reset();
+        }
+        Info("HUD mask from the game's alpha: %s\n", m_hudMask ? "looked for in every frame" : "off, cannot be made");
     }
     // The game's own vectors are parked (2026-11-17): live only 12 % of the frames agreed with the
     // optical flow, and only Vulkan games with Streamline DLSS hand them over. The setting stays,
@@ -2108,9 +2285,14 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
     }
     // A frame whose vectors were never collected is dropped: only the newest counts.
     m_pending = false;
+    m_hudCollect = false;
+    m_choiceDue = false;
+    m_lastFlowUsable = false;
+    m_lastRotationUsable = false;
     const double submitStartMs = NowMs();
     const bool timed = m_tsDisjoint != nullptr;
     bool executed = false;
+    bool hudDispatched = false;
     m_tsPending = false;
     if (timed) {
         m_context->Begin(m_tsDisjoint.Get());
@@ -2170,7 +2352,9 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
         bool haveRotationField = false;
         ID3D11Buffer* fieldCb = m_fieldParams.Get();
         ID3D11Buffer* noFieldCb = nullptr;
-        if ((m_compensate || m_hints || m_patternCheck) && m_rotationCs && m_rotationUav && m_lutView
+        // (Server frame interpolation uses it as its camera-only candidate.)
+        if ((m_compensate || m_hints || m_patternCheck || Settings::Instance().m_serverFrameGeneration > 1) && m_rotationCs
+            && m_rotationUav && m_lutView
             && WriteFieldParams(m_inputTimestamps[reference], timestampNs) == 2) {
             ID3D11ShaderResourceView* lut = m_lutView.Get();
             ID3D11UnorderedAccessView* rotationUav = m_rotationUav.Get();
@@ -2182,6 +2366,7 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
             m_context->CSSetShaderResources(0, 1, &noSrv);
             m_context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             haveRotationField = true;
+            m_lastRotationUsable = true;
         }
         NvOFGPUBufferHandle referenceHandle = m_inputHandles[reference];
         const bool compensated = m_compensate && haveRotationField;
@@ -2231,6 +2416,7 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
         out.outputBuffer = m_outputHandle;
         out.bwdOutputBuffer = m_bidirectional ? m_backwardHandle : nullptr;
         const NV_OF_STATUS status = m_api.nvOFExecute(m_handle, &in, &out);
+        m_lastFlowUsable = status == NV_OF_SUCCESS && !compensated && m_outputSrv;
         static int failuresReported = 0;
         if (status != NV_OF_SUCCESS && failuresReported < 5) {
             failuresReported++;
@@ -2360,6 +2546,16 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
                     m_fitValid = true;
                 }
                 m_context->CSSetShader(nullptr, nullptr, 0);
+                if (m_plane) {
+                    PlaneMotion::Poses planePoses;
+                    if (PlanePoses(m_inputTimestamps[reference], timestampNs, planePoses)) {
+                        m_plane->Dispatch(m_packedSrv[m_current].Get(), m_packedSrv[reference].Get(),
+                                          inChecked ? m_cellsCheckedSrv.Get() : m_cellsSrv.Get(),
+                                          inChecked ? m_cellsUav.Get() : m_cellsCheckedUav.Get(), planePoses);
+                        inChecked = !inChecked;
+                        m_statPlaneFrames++;
+                    }
+                }
                 m_context->CopyResource(m_cellsStaging.Get(), inChecked ? m_cellsChecked.Get() : m_cells.Get());
             }
             if (!m_gpuCells || m_validateFrames > 0) {
@@ -2368,6 +2564,10 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
                     m_context->CopyResource(m_backwardStaging.Get(), m_backward.Get());
                 }
                 m_context->CopyResource(m_contrastStaging.Get(), m_contrast.Get());
+            }
+            if (m_hudMask) {
+                m_hudMask->Dispatch(m_rgbaView.Get(), haveRotationField ? m_rotationView.Get() : nullptr);
+                hudDispatched = true;
             }
             if (timed) {
                 m_context->End(m_ts[3].Get());
@@ -2384,6 +2584,10 @@ void PyroWaveMotion::Submit(ID3D11Texture2D* frame, uint64_t timestampNs) {
             m_pendingSubmitCpuMs = m_pendingSubmitMs - submitStartMs;
         }
     }
+    if (m_hudMask && !hudDispatched) {
+        // Nothing is sent for this frame, but the next one's HUD motion is against it.
+        m_hudMask->Dispatch(m_rgbaView.Get(), nullptr);
+    }
     if (timed && !executed) {
         m_context->End(m_tsDisjoint.Get());
     }
@@ -2397,27 +2601,48 @@ bool PyroWaveMotion::CellsOnGpu() {
     if (FAILED(m_context->Map(m_cellsStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
         return false;
     }
+    // Sums in locals and no branches: the vectors wait for this loop.
+    const int width = m_gridWidth;
+    uint32_t consistentAll = 0, vectorsAll = 0, consistentCut = 0, vectorsCut = 0, cellsCut = 0;
+    uint32_t inconsistent = 0, flat = 0, neighbourhood = 0, pattern = 0, planes = 0;
     for (int gy = 0; gy < m_gridHeight; gy++) {
         const int32_t* row = reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(mapped.pData) + size_t(gy) * mapped.RowPitch);
-        for (int gx = 0; gx < m_gridWidth; gx++) {
+        int16_t* grid = m_grid.data() + 2 * size_t(gy) * width;
+        uint8_t* planeRow = m_plane ? m_planeCells.data() + size_t(gy) * width : nullptr;
+        for (int gx = 0; gx < width; gx++) {
             const int32_t* c = row + 4 * gx;
-            const size_t i = 2 * (size_t(gy) * m_gridWidth + gx);
-            m_grid[i] = int16_t(c[0]);
-            m_grid[i + 1] = int16_t(c[1]);
-            m_statConsistentVectors += c[2] & 0x7fff;
-            m_statVectors += uint32_t(c[2]) >> 16;
-            if ((c[2] & 0x8000) == 0) {
-                m_cutConsistent += c[2] & 0x7fff;
-                m_cutVectors += uint32_t(c[2]) >> 16;
-                m_cutCells++;
+            grid[2 * gx] = int16_t(c[0]);
+            grid[2 * gx + 1] = int16_t(c[1]);
+            const uint32_t passed = uint32_t(c[2]) & 0x7fff, all = uint32_t(c[2]) >> 16;
+            const uint32_t counts = (uint32_t(c[2]) >> 15 & 1) ^ 1; // for the cut check
+            consistentAll += passed;
+            vectorsAll += all;
+            consistentCut += passed * counts;
+            vectorsCut += all * counts;
+            cellsCut += counts;
+            const int32_t kind = c[3];
+            inconsistent += kind == 1;
+            flat += kind == 2;
+            neighbourhood += kind == 3;
+            pattern += (kind == 4) | (kind == 5);
+            if (planeRow) {
+                const uint8_t plane = kind == PlaneMotion::kPlaneClass;
+                planeRow[gx] = plane;
+                planes += plane;
             }
-            m_statInconsistentCells += c[3] == 1;
-            m_statFlatCells += c[3] == 2;
-            m_statNeighbourhoodCells += c[3] == 3;
-            m_statPatternCells += c[3] == 4 || c[3] == 5;
         }
     }
     m_context->Unmap(m_cellsStaging.Get(), 0);
+    m_statConsistentVectors += consistentAll;
+    m_statVectors += vectorsAll;
+    m_cutConsistent += consistentCut;
+    m_cutVectors += vectorsCut;
+    m_cutCells += cellsCut;
+    m_statInconsistentCells += inconsistent;
+    m_statFlatCells += flat;
+    m_statNeighbourhoodCells += neighbourhood;
+    m_statPatternCells += pattern;
+    m_statPlaneCells += planes;
     m_statCells += uint64_t(m_gridWidth) * m_gridHeight;
     if (m_neighbourhoodCheck && !m_neighbourhoodCs) {
         NeighbourhoodCheckOnCpu(m_grid, true);
@@ -2710,6 +2935,7 @@ bool PyroWaveMotion::Collect(
                 m_grid[i] = PyroWaveStripes::MotionUnreliable;
                 m_grid[i + 1] = 0;
             }
+            std::fill(m_planeCells.begin(), m_planeCells.end(), uint8_t(0));
             m_statCutFrames++;
             cut = true;
         }
@@ -2728,8 +2954,8 @@ bool PyroWaveMotion::Collect(
     if (m_fromGame) {
         if (cut) {
             m_statGameCut++;
-        } else {
-            ApplyGameVectors();
+        } else if (ApplyGameVectors()) {
+            std::fill(m_planeCells.begin(), m_planeCells.end(), uint8_t(0));
         }
     }
     LumaRecordGrid(m_pendingTimestamp);
@@ -2749,10 +2975,52 @@ bool PyroWaveMotion::Collect(
     header.grid_height = (uint16_t)m_gridHeight;
     header.cell_pixels = (uint16_t)m_cellPixels;
     PackRows(m_rowBuffers, prefix, header, maxPacketBytes, buffer, sizes, m_statBytes);
-    if (m_choiceReady) {
+    m_hudCollect = m_hudMask != nullptr;
+    m_hudReference = m_pendingReference;
+    m_choiceDue = m_choiceReady;
+    m_statFrames++;
+    return true;
+}
+
+void PyroWaveMotion::StartChoice() {
+    if (m_choiceDue) {
+        m_choiceDue = false;
         DispatchChoice();
     }
-    m_statFrames++;
+}
+
+// The HUD of the frame just collected (PyroWaveStripes::HudMotionMagic and HudMaskMagic), when the
+// game's alpha holds one.
+bool PyroWaveMotion::CollectHud(
+    uint16_t stripeCount, size_t maxPacketBytes, std::vector<uint8_t>& buffer, std::vector<uint32_t>& sizes
+) {
+    if (!m_hudCollect) {
+        return false;
+    }
+    m_hudCollect = false;
+    if (!m_hudMask || !m_hudMask->Read(m_rowBuffers, m_hudMotion)) {
+        return false;
+    }
+    PyroWaveStripes::PacketPrefix prefix = {};
+    prefix.stripe = PyroWaveStripes::MotionStripe;
+    prefix.stripe_count = stripeCount;
+    PyroWaveStripes::MotionHeader header = {};
+    header.version = PyroWaveStripes::HudMaskVersion;
+    header.reference_timestamp_ns = m_hudReference;
+    std::vector<std::vector<uint8_t>> motionRows(size_t(m_hudMask->TilesY()));
+    for (int y = 0; y < m_hudMask->TilesY(); y++) {
+        EncodeMotionRow(m_hudMotion.data() + size_t(y) * m_hudMask->TilesX() * 2, m_hudMask->TilesX(), motionRows[y]);
+    }
+    header.magic = PyroWaveStripes::HudMotionMagic;
+    header.grid_width = (uint16_t)m_hudMask->TilesX();
+    header.grid_height = (uint16_t)m_hudMask->TilesY();
+    header.cell_pixels = (uint16_t)HudMask::kTile;
+    PackRows(motionRows, prefix, header, maxPacketBytes, buffer, sizes, m_statHudBytes);
+    header.magic = PyroWaveStripes::HudMaskMagic;
+    header.grid_width = (uint16_t)m_hudMask->Width();
+    header.grid_height = (uint16_t)m_hudMask->Height();
+    header.cell_pixels = 2;
+    PackRows(m_rowBuffers, prefix, header, maxPacketBytes, buffer, sizes, m_statHudBytes);
     return true;
 }
 
@@ -2774,7 +3042,7 @@ void PyroWaveMotion::DispatchChoice() {
             row[4 * gx] = reliable ? -cells[2 * gx] / 32.0f : 0.0f;
             row[4 * gx + 1] = reliable ? -cells[2 * gx + 1] / 32.0f : 0.0f;
             row[4 * gx + 2] = reliable ? 1.0f : 0.0f;
-            row[4 * gx + 3] = 0.0f;
+            row[4 * gx + 3] = reliable && !m_planeCells.empty() && m_planeCells[size_t(gy) * m_gridWidth + gx] ? 1.0f : 0.0f;
         }
     }
     m_context->Unmap(m_motionUpload.Get(), 0);
@@ -2784,6 +3052,53 @@ void PyroWaveMotion::DispatchChoice() {
 // The field parameters for two frames (kRotation and the field passes): 0 without the view
 // tangents (nothing to compute), 1 with the identity rotation (no poses for them), 2 with the head
 // rotation between them.
+// Both frames' head poses for PlaneMotion: the rotation from the newer eye's space into the older
+// eye's, and per eye the newer eye's position in the older eye's space (head position plus half the
+// eye distance along the head's x). False without both poses or the views' tangents.
+bool PyroWaveMotion::PlanePoses(uint64_t olderTimestamp, uint64_t newerTimestamp, PlaneMotion::Poses& out) {
+    std::shared_ptr<PoseHistory> poses;
+    bool haveTangents;
+    {
+        std::lock_guard<std::mutex> lock(g_choiceMutex);
+        poses = g_poseHistory;
+        std::memcpy(out.tangents, g_tangents, sizeof(out.tangents));
+        haveTangents = g_haveTangents;
+        out.ipd = g_ipd;
+    }
+    if (!haveTangents || !poses) {
+        return false;
+    }
+    const auto older = poses->GetPoseAt(olderTimestamp);
+    const auto newer = poses->GetPoseAt(newerTimestamp);
+    if (!older || !newer) {
+        return false;
+    }
+    const FfiQuat& a = older->motion.orientation;
+    const FfiQuat& b = newer->motion.orientation;
+    const float qa[4] = { a.x, a.y, a.z, a.w }, qb[4] = { b.x, b.y, b.z, b.w };
+    float ro[9], rn[9];
+    QuatToMatrix(qa, ro);
+    QuatToMatrix(qb, rn);
+    // older^-1 * newer = ro^T rn.
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            out.rotation[3 * i + j] = ro[i] * rn[j] + ro[3 + i] * rn[3 + j] + ro[6 + i] * rn[6 + j];
+        }
+    }
+    for (int eye = 0; eye < 2; eye++) {
+        const float off = eye == 0 ? -out.ipd * 0.5f : out.ipd * 0.5f;
+        float d[3];
+        for (int i = 0; i < 3; i++) {
+            // (newer head + rn * off_x) - (older head + ro * off_x), off along the head's x.
+            d[i] = (newer->motion.position[i] - older->motion.position[i]) + (rn[3 * i] - ro[3 * i]) * off;
+        }
+        for (int i = 0; i < 3; i++) {
+            out.translation[eye][i] = ro[i] * d[0] + ro[3 + i] * d[1] + ro[6 + i] * d[2];
+        }
+    }
+    return true;
+}
+
 int PyroWaveMotion::WriteFieldParams(uint64_t olderTimestamp, uint64_t newerTimestamp) {
     // Head rotation between the two frames, from the poses the headset sent for them (what its
     // FramePoseHistory holds): older^-1 * newer takes directions in the newer frame's eye space into
@@ -2903,7 +3218,7 @@ void PyroWaveMotion::DispatchChoicePasses() {
     pass(m_rotationCs.Get(), m_fieldParams.Get(), { m_lutView.Get() }, m_rotationUav.Get(), cellGroupsX, cellGroupsY);
     pass(m_fillCs.Get(), m_fieldParams.Get(), { m_motionUploadView.Get(), m_rotationView.Get() }, m_filledUav.Get(),
          cellGroupsX, cellGroupsY);
-    pass(m_medianCs.Get(), m_fieldParams.Get(), { m_filledView.Get(), m_rotationView.Get() }, m_fieldUav.Get(),
+    pass(m_medianCs.Get(), m_fieldParams.Get(), { m_filledView.Get(), m_rotationView.Get(), m_motionUploadView.Get() }, m_fieldUav.Get(),
          cellGroupsX, cellGroupsY);
     ID3D11SamplerState* sampler = m_linearSampler.Get();
     m_context->CSSetSamplers(0, 1, &sampler);
@@ -2940,7 +3255,7 @@ void PyroWaveMotion::DispatchChoicePasses() {
                    m_motionUploadView.Get(), m_fitSrv.Get() },
                  m_costsUav.Get(), blockGroupsX, blockGroupsY);
             pass(m_refineCs.Get(), m_edgeParams.Get(),
-                 { m_costsSrv.Get(), (n == 0 ? m_choiceSrv : m_choiceSrvB)[m_choiceIndex].Get() },
+                 { m_costsSrv.Get(), (n == 0 ? m_choiceSrv : m_choiceSrvB)[m_choiceIndex].Get(), m_motionUploadView.Get() },
                  (n == 0 ? m_choiceView : m_choiceViewB)[target].Get(), blockGroupsX, blockGroupsY);
             made++;
         }
@@ -3016,7 +3331,8 @@ bool PyroWaveMotion::CollectChoice(
         for (int by = 0; by < m_blockHeight; by++) {
             const uint8_t* row = static_cast<const uint8_t*>(mapped.pData) + size_t(by) * mapped.RowPitch;
             for (int bx = 0; bx < m_blockWidth; bx++) {
-                m_choiceBits[bx] = std::min<uint8_t>(row[bx], 2);
+                // 3: a plane (PlaneMotion); only with the setting on.
+                m_choiceBits[bx] = std::min<uint8_t>(row[bx], 3);
             }
             m_rowBuffers[by].clear();
             EncodeChoiceRow(m_choiceBits.data(), m_blockWidth, m_rowBuffers[by]);
@@ -3493,6 +3809,22 @@ void PyroWaveMotion::ReportIfDue() {
             m_statWaitMs / n
         );
     }
+    if (m_plane) {
+        // Cells counted by CellsOnGpu (cuts included, where they are sent unreliable after all).
+        Info("PyroWave motion vectors: planes from stereo depth in %llu frames, %.1f %% of the cells take a plane's motion, "
+             "%.2f ms GPU per frame\n",
+             (unsigned long long)m_statPlaneFrames, m_statCells ? 100.0 * double(m_statPlaneCells) / double(m_statCells) : 0.0,
+             m_plane->TakeGpuMs());
+        m_statPlaneFrames = 0;
+        m_statPlaneCells = 0;
+    }
+    if (m_hudMask) {
+        m_hudMask->Report((now - m_statStartMs) / 1000.0);
+        if (m_statHudBytes > 0) {
+            Info("HUD mask from the game's alpha: %.1f KB per frame\n", m_statHudBytes / frames / 1024.0);
+        }
+        m_statHudBytes = 0;
+    }
     m_statTimed = 0;
     m_statStageMs[0] = m_statStageMs[1] = m_statStageMs[2] = 0.0;
     m_statGpuSpanMs = 0.0;
@@ -3632,6 +3964,7 @@ void PyroWaveMotion::Release() {
     m_costsSrv.Reset();
     m_costs.Reset();
     m_edgeParams.Reset();
+    m_hudMask.reset();
     m_grayHalfCs.Reset();
     m_packCs.Reset();
     m_selectEdgesCs.Reset();
@@ -3680,6 +4013,8 @@ void PyroWaveMotion::Release() {
     m_patternParams.Reset();
     m_cellsCheckedSrv.Reset();
     m_cellsUav.Reset();
+    m_plane.reset();
+    m_planeCells.clear();
     m_cells.Reset();
     m_contrastSrv.Reset();
     m_backwardSrv.Reset();

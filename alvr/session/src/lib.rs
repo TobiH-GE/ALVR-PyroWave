@@ -120,6 +120,19 @@ pub struct OpenvrConfig {
     pub pyrowave_chroma_444: bool,
     pub pyrowave_intermediate_16bit: bool,
     pub pyrowave_high_priority_queue: bool,
+    // Rate control quality threshold (an RDO bucket of PyroWave's rate control), 0 = off.
+    pub pyrowave_quality_threshold: u32,
+    // Weight the rate control for the headset's pixel density instead of a PC monitor's.
+    pub pyrowave_headset_weights: bool,
+    // Video -> Server frame interpolation: frames sent per game frame (1 = off), the stream's rate.
+    pub server_frame_generation: u32,
+    pub server_frame_generation_rate: f32,
+    // 0 interpolation, 1 extrapolation.
+    pub server_frame_generation_method: u32,
+    // Server frame interpolation's "Use motion choice".
+    pub server_frame_generation_choice: bool,
+    // "In-betweens in the game frame's view".
+    pub server_frame_generation_game_view: bool,
     pub pyrowave_motion_vectors: bool,
     pub pyrowave_motion_choice: bool,
     pub pyrowave_motion_choice_edges: bool,
@@ -137,6 +150,8 @@ pub struct OpenvrConfig {
     pub pyrowave_motion_vectors_from_game: bool,
     pub pyrowave_motion_vectors_compensate_rotation: bool,
     pub pyrowave_motion_vectors_rotation_hints: bool,
+    pub pyrowave_motion_vectors_planes: bool,
+    pub pyrowave_hud_mask_from_game: bool,
 
     // these settings are not used on the C++ side, but we need them to correctly trigger a SteamVR
     // restart

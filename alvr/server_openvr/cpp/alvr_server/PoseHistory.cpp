@@ -2,6 +2,7 @@
 #include "Logger.h"
 #include "Utils.h"
 #include "include/openvr_math.h"
+#include <algorithm>
 #include <mutex>
 #include <optional>
 
@@ -78,6 +79,35 @@ std::optional<PoseHistory::TrackingHistoryFrame> PoseHistory::GetPoseAt(uint64_t
 
     Debug("PoseHistory::GetPoseAt: No pose matched.");
     return {};
+}
+
+std::optional<uint64_t> PoseHistory::NearestTimestamp(uint64_t timestampNs, uint64_t maxDistanceNs) const {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    std::optional<uint64_t> best;
+    uint64_t bestDistance = maxDistanceNs + 1;
+    for (const auto& frame : m_poseBuffer) {
+        const uint64_t distance = frame.targetTimestampNs > timestampNs ? frame.targetTimestampNs - timestampNs
+                                                                         : timestampNs - frame.targetTimestampNs;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = frame.targetTimestampNs;
+        }
+    }
+    return best;
+}
+
+std::vector<uint64_t> PoseHistory::TimestampsBetween(uint64_t olderNs, uint64_t newerNs) const {
+    std::vector<uint64_t> out;
+    std::unique_lock<std::mutex> lock(m_mutex);
+    for (const auto& frame : m_poseBuffer) {
+        if (frame.targetTimestampNs > olderNs && frame.targetTimestampNs < newerNs) {
+            out.push_back(frame.targetTimestampNs);
+        }
+    }
+    lock.unlock();
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
 }
 
 void PoseHistory::SetTransform(const vr::HmdMatrix34_t& transform) {

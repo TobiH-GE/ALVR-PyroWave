@@ -49,6 +49,56 @@ pub enum OpticalFlowPerfLevel {
     Fast = 20,
 }
 
+// Server frame interpolation: how many frames the streamer sends per frame the game renders.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum ServerFrameGeneration {
+    #[schema(strings(display_name = "Off"))]
+    Off,
+    #[schema(strings(display_name = "2x"))]
+    X2,
+    #[schema(strings(display_name = "3x"))]
+    X3,
+}
+
+// How the streamer makes the frames in between.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[schema(gui = "button_group")]
+pub enum ServerFrameGenerationMethod {
+    #[schema(strings(display_name = "Interpolation"))]
+    Interpolation,
+    #[schema(strings(display_name = "Extrapolation (faster)"))]
+    Extrapolation,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct ServerFrameInterpolationConfig {
+    #[schema(strings(
+        display_name = "Frame generation",
+        help = "Off: as before. 2x: the game at half of Preferred FPS (50 fps for 100 Hz), one frame sent in between each two. 3x: a third (33.3 fps for 100 Hz), two in between."
+    ))]
+    pub frame_generation: ServerFrameGeneration,
+
+    #[schema(strings(
+        help = r#"How the frames in between are made, from the game's last two frames and the optical flow this PC measures between them (NVIDIA Optical Flow, switched on with this):
+Interpolation: frames between the game's last two; per pixel the motion is used only where it explains both frames better than no motion, and where they disagree the newer frame is taken alone. Smoothest; the game's frame goes out after its in-betweens: one display period (2x) or two (3x) more latency (head rotation stays instant, the headset reprojects every frame).
+Extrapolation (faster): the game's frame goes out at once and the frames after it carry its motion on. No extra latency; guesses more where something comes out from behind an object."#
+    ))]
+    pub method: ServerFrameGenerationMethod,
+
+    #[schema(strings(
+        display_name = "Use motion choice",
+        help = r#"Interpolation: the frames in between are made the way the headset makes its own (Client frame interpolation): from the checked motion field and the motion choice per 8x8 pixels (the field, head rotation only, or no motion, compared on edges), with the older frame where the newer one covers something. Text, logos and HUD stay steadier. Made on this PC independently of Client frame interpolation's "Send motion choice"; nothing extra is sent. Off: the optical flow is used directly (the method before)."#
+    ))]
+    pub motion_choice: bool,
+
+    #[schema(strings(
+        display_name = "In-betweens in the game frame's view",
+        help = r#"With "Use motion choice": each frame in between is made in the view of the game frame before it and the headset reprojects it from that frame's pose, exactly as it does the game's frames and as Client frame interpolation does. Text and logos on still surfaces then stay as sharp and steady as on the game's frames. Off: the head rotation is estimated into each frame in between (its own display's pose). Needs a headset build from 2026-12-15 on: an older one draws these frames fixed to the head."#
+    ))]
+    pub game_frame_view: bool,
+}
+
 // How many frames the headset shows per frame the game renders (Video -> Frame interpolation).
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub enum FrameGeneration {
@@ -344,6 +394,21 @@ pub struct PyroWaveConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub high_priority_queue: bool,
+
+    #[schema(strings(
+        display_name = "Quality target",
+        help = "Off: every frame is filled up to Bits per pixel. On: the rate control also leaves out the detail that costs more bytes than it adds quality at this threshold, even when the frame would fit, so frames that are easy to code (cockpit, space, menus) come out smaller; Bits per pixel stays the upper bound, so hard frames are coded as before. Higher = smaller frames, lower quality; each step is about 0.75 dB. Measured on No Man's Sky recordings at 2.0 bpp: at 52 ground scenes stayed at 2.0 bpp and 43.5-44.4 dB, cockpit scenes dropped from 2.0 to 1.2-1.3 bpp (49.5 -> 46 dB, still above the ground scenes); at 54 cockpit scenes 0.8-0.9 bpp (44 dB) and ground scenes 1.5-1.6 bpp (41-42 dB). Needs the PyroWave DLL with this extension (pyrowave-patches/0004); the headset needs nothing."
+    ))]
+    #[schema(gui(slider(min = 40, max = 64, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    pub quality_target: Switch<u32>,
+
+    #[schema(strings(
+        display_name = "Weight detail for the headset",
+        help = "Which detail the rate control leaves out first. Off: PyroWave's own weighting, made for a PC monitor at 1 m (65 pixels per degree), where fine detail is hard to see. On: weighted for the headset (about 39 pixels per degree in the middle of the picture), and color counts as much as brightness. Same size, better picture: measured on game recordings at 2.0 bpp about 2 dB more brightness detail with about the same color; or the same quality with a quarter to a third less data. Quality target keeps its meaning in frame size. Needs the PyroWave DLL with this extension (pyrowave-patches/0006); the headset needs nothing."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub headset_weights: bool,
 }
 
 // The motion vectors for the headset's frame interpolation (Video → Frame interpolation), made by
@@ -472,6 +537,20 @@ pub struct FrameInterpolationConfig {
     ))]
     #[schema(flag = "steamvr-restart")]
     pub motion_vectors_rotation_hints: bool,
+
+    #[schema(strings(
+        display_name = "Motion vectors: planes from stereo depth",
+        help = "With Send motion choice and Motion choice: compare edges. Content that stands still in the room (a panel, a wall with text, a cockpit) moves between two frames exactly by the head's motion at its depth. The streamer finds that depth from the frame's two eyes (block matching on the half resolution gray) and, for content nearer than 8 m, replaces a cell's motion vector by that motion where the two frames agree along it at least as well as along the optical flow's vector. Those blocks go out with choice 3, and the headset takes their vector as it is, without its median and dead zone. Offline with the real frames and poses: edge error of the in-between on ALVR Home's test picture 36.1 -> 15.1 (in 1/255), NMS cockpit 9.22 -> 7.57, landscape unchanged. NEEDS A HEADSET APP THAT KNOWS CHOICE 3 (an older one takes those blocks as no motion, which is wrong while the head moves). About 0.5 ms of GPU time per frame."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub motion_vectors_planes: bool,
+
+    #[schema(strings(
+        display_name = "HUD mask from the game",
+        help = "With Send motion vectors, for games started through ALVR-Host. Some games (No Man's Sky) draw their HUD last, over the finished picture, and leave in its alpha channel exactly which pixels it covers. The streamer sends that mask and the HUD's own motion with each frame, and the headset (setting Interpolation: HUD Mask) keeps the reticle and texts in one piece on the in-betweens instead of guessing where they are. Sent only while the channel holds such a HUD; other games stay as they are. Not with color correction or a game picture that ALVR upscales. The picture itself is not changed."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub hud_mask_from_game: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1055,7 +1134,7 @@ If you want to reduce the amount of pixelation on the edges, increase the center
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "Phase-lock frame pacing to headset",
-        help = r"Aligns the virtual vsync that paces SteamVR with the arrival of the headset's tracking, so SteamVR starts each frame right after the newest head pose arrived. Without it the alignment is random per session, which can cost a whole frame of latency (measured with JPEG XS: 50.5 vs 61.6 ms total). Adjusts gradually, so network jitter does not disturb the frame pacing. Only has an effect with server frame pacing enforced."
+        help = r"Aligns the virtual vsync that paces SteamVR with the arrival of the headset's tracking, so SteamVR starts each frame right after the newest head pose arrived. Without it the alignment is random per session, which can cost a whole frame of latency (measured: 50.5 vs 61.6 ms total). Adjusts gradually, so network jitter does not disturb the frame pacing. Only has an effect with server frame pacing enforced."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub phase_lock_frame_pacing: bool,
@@ -1073,10 +1152,18 @@ If you want to reduce the amount of pixelation on the edges, increase the center
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
-        display_name = "Frame interpolation (motion vectors)",
+        display_name = "Client frame interpolation",
         help = r#"Motion vectors for the headset's frame interpolation (a 45 fps stream shown at 90 Hz with in-between frames), made on this PC by NVIDIA Optical Flow. Uses the motion code of PyroWave in the background, also for H.264, HEVC and AV1 when NVENC encodes them (not with AMF or software encoding). The interpolation itself is switched on in the headset app."#
     ))]
     pub frame_interpolation: FrameInterpolationConfig,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Server frame interpolation",
+        help = r#"Frame generation on this PC: the game renders at a half or a third of Preferred FPS, and the streamer sends the frames in between itself, one display period apart, so the headset receives and shows the full rate (it does no frame interpolation of its own then). Every frame is encoded, sent and decoded: two or three times the network bandwidth and the headset's decoding of a stream at the game's rate. PyroWave only. Takes precedence over Client frame interpolation's Frame generation."#
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub server_frame_interpolation: ServerFrameInterpolationConfig,
 
     #[schema(strings(
         help = "Attempts to use a software decoder on the device. Slow, but may work around broken codecs."
@@ -1727,7 +1814,7 @@ TCP: Slower than UDP, but more stable. Pick this if you experience video or audi
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "UDP: hand Windows many packets per send call",
-        help = "Streamer on Windows, UDP only. Gives the network stack up to ~64 KB at once and lets it cut them into packets of the size above (UDP segmentation offload; done in software when the network adapter cannot). The packets on the wire stay the same, only the number of send calls drops, about 46 times at 1400 B. One call per packet capped the JPEG XS streamer at 0.4-2.7 Gbit/s. For PyroWave the packets are padded to full size so that consecutive ones can share a call (about 1% more data). If Windows refuses it, the streamer falls back to one call per packet on its own."
+        help = "Streamer on Windows, UDP only. Gives the network stack up to ~64 KB at once and lets it cut them into packets of the size above (UDP segmentation offload; done in software when the network adapter cannot). The packets on the wire stay the same, only the number of send calls drops, about 46 times at 1400 B. One call per packet capped the streamer at 0.4-2.7 Gbit/s. For PyroWave the packets are padded to full size so that consecutive ones can share a call (about 1% more data). If Windows refuses it, the streamer falls back to one call per packet on its own."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub udp_send_segmentation: bool,
@@ -2132,7 +2219,23 @@ pub fn session_settings_default() -> SettingsDefault {
                     chroma_444: false,
                     intermediate_16bit: true,
                     high_priority_queue: true,
+                    quality_target: SwitchDefault {
+                        enabled: false,
+                        content: 52,
+                    },
+                    headset_weights: true,
                 },
+            },
+            server_frame_interpolation: ServerFrameInterpolationConfigDefault {
+                gui_collapsed: true,
+                frame_generation: ServerFrameGenerationDefault {
+                    variant: ServerFrameGenerationDefaultVariant::Off,
+                },
+                method: ServerFrameGenerationMethodDefault {
+                    variant: ServerFrameGenerationMethodDefaultVariant::Interpolation,
+                },
+                motion_choice: true,
+                game_frame_view: true,
             },
             frame_interpolation: FrameInterpolationConfigDefault {
                 gui_collapsed: true,
@@ -2159,6 +2262,8 @@ pub fn session_settings_default() -> SettingsDefault {
                 motion_vectors_from_game: false,
                 motion_vectors_compensate_rotation: false,
                 motion_vectors_rotation_hints: false,
+                motion_vectors_planes: false,
+                hud_mask_from_game: true,
             },
             mediacodec_extra_options: {
                 fn int32_default(int32: i32) -> MediacodecPropertyDefault {

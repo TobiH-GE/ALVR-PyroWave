@@ -293,6 +293,23 @@ impl SettingControl {
         }
     }
 
+    // The content of a switch, optional or choice whose head is drawn as unused (drawing_unused,
+    // see section.rs): a single cell (a slider, a box) gets no entry and path of its own, so it is
+    // drawn disabled here; sections check their entries by their own paths. Until 2026-12-17 the
+    // Constant bitrate slider stayed editable with PyroWave, which does not use it.
+    pub fn content_ui(
+        &mut self,
+        ui: &mut Ui,
+        session_fragment: &mut json::Value,
+        allow_inline: bool,
+    ) -> Option<PathValuePair> {
+        if drawing_unused() && matches!(self, Self::Boolean(_) | Self::Text(_) | Self::Numeric(_)) {
+            ui.add_enabled_ui(false, |ui| self.ui(ui, session_fragment, allow_inline)).inner
+        } else {
+            self.ui(ui, session_fragment, allow_inline)
+        }
+    }
+
     // inline: first field child, could be rendered beside the field label
     pub fn ui(
         &mut self,

@@ -43,6 +43,18 @@ public:
     void Initialize() override;
     void Shutdown() override;
 
+    void SetHoldNextFrame(bool hold) override { m_holdFrame = hold; }
+    bool SendServerFrame(bool generated, float t, uint64_t targetTimestampNs, double spanNs, int slot = -1) override;
+    int LastCapturedSlot() const override { return m_capturedSlot; }
+    int PollServerField(bool wait) override;
+    void SetServerFramePair(uint64_t olderNs, uint64_t newerNs) override {
+        m_pairOlderNs = olderNs;
+        m_pairNewerNs = newerNs;
+    }
+    bool ServerFrameTimestamps(uint64_t olderNs, uint64_t newerNs, std::vector<uint64_t>& out) override {
+        return PyroWaveMotion::PoseTimestampsBetween(olderNs, newerNs, out);
+    }
+
     void Transmit(
         ID3D11Texture2D* pTexture,
         uint64_t presentationTime,
@@ -82,6 +94,12 @@ private:
         decltype(&pyrowave_encoder_get_mapped_raw_bitstream) encoder_get_mapped_raw_bitstream
             = nullptr;
         decltype(&pyrowave_encoder_destroy) encoder_destroy = nullptr;
+        // ALVR extension (pyrowave-patches/0004), optional: an older DLL lacks it. Declared by
+        // hand so that the streamer also builds against a header without it.
+        pyrowave_result (*encoder_set_quality_threshold)(pyrowave_encoder, uint32_t) = nullptr;
+        // The same for pyrowave-patches/0006.
+        pyrowave_result (*encoder_set_viewing_model)(pyrowave_encoder, float, float, float)
+            = nullptr;
     };
 
     void LoadApi();
@@ -121,6 +139,33 @@ private:
     // Shared timeline. Odd values are signaled by D3D11 when a copy is done, even values by
     // Vulkan when it has read the copy.
     Microsoft::WRL::ComPtr<ID3D11Fence> m_fence;
+    // Transmit for a frame in between (TransmitGenerated): no copy, no motion, its own time stamp.
+    bool m_generatedFrame = false;
+    bool TransmitGenerated(uint64_t targetTimestampNs);
+    bool m_holdFrame = false;
+    int m_capturedSlot = -1;
+    bool m_fieldPending = false;
+    int m_fieldSlot = -1;
+    uint64_t m_pairOlderNs = 0, m_pairNewerNs = 0;
+    uint64_t m_gameViewPair = 0, m_statGameView = 0;
+    uint32_t m_gameViewCount = 0;
+    // Server frame interpolation's fast path: the fence value its D3D12 queue signals when it wrote
+    // the frame (TransmitGenerated then uses it instead of signalling from D3D11); 0 = none.
+    uint64_t m_externalCopiedValue = 0;
+    // After the game frame's own work on the D3D11 context: its flow and rotation copied for the
+    // fast path, and the fence signalled for it.
+    void CaptureForServerFrames(ID3D11DeviceContext* context, bool field = false);
+    std::unique_ptr<class ServerFrameGen> m_frameGen;
+    uint64_t m_statMade = 0, m_statFallback = 0, m_statHeld = 0, m_statNoPose = 0, m_statNotWritten = 0, m_statMadeClient = 0, m_statField = 0, m_statRotation = 0;
+    double m_statRotationOff = 0;
+    // Server frame interpolation's timing diagnosis (logged every 5 s): the time stamps of the frames
+    // that went out, one after the other, and when they went out. Steps of the time stamp and of the
+    // send time: under 1 ms (the same time stamp twice), 1-7, 7-13 (one display), 13-17, 17-23 (two),
+    // 23 and more; and steps backwards.
+    uint64_t m_diagLastTimestamp = 0;
+    std::chrono::steady_clock::time_point m_diagLastSend;
+    uint32_t m_diagStamp[6] = {}, m_diagSend[6] = {}, m_diagBackwards = 0;
+    void NoteSentFrame(uint64_t targetTimestampNs);
     pyrowave_sync_object m_sync = nullptr;
     uint64_t m_fenceValue = 0;
     // Fires when D3D11 has finished the copy (and with it the composition before it), so the
@@ -169,7 +214,8 @@ private:
     std::vector<uint32_t> m_motionSizes;
     // Sends the motion packets of the current frame if they are ready (or, with wait, once they
     // are); returns true once they went out.
-    bool SendMotionPackets(uint64_t targetTimestampNs, bool wait, double waitMs = 4.0);
+    bool SendMotionPackets(uint64_t targetTimestampNs, bool wait, double waitMs = 0.0, bool beforeFrame = false);
+    void SendHudPackets(uint64_t targetTimestampNs);
     bool SendChoicePackets(uint64_t targetTimestampNs, bool wait, double waitMs = 4.0);
     // Set when a frame could not be encoded for good (e.g. an input format the encoder does
     // not take), so the log gets one error instead of one per frame.
@@ -183,6 +229,13 @@ private:
     uint64_t m_statPackets = 0;
     double m_statPhaseSumMs[kPhaseCount] = {};
     double m_statPhaseMaxMs[kPhaseCount] = {};
+    // When the motion packets went out, after the frame was ready: vectors, choice, HUD; and the
+    // frame's last piece, over the frames whose vectors were sent.
+    double m_statMotionSentMs[4] = {};
+    std::chrono::steady_clock::time_point m_frameReadyForMotion;
+    double m_statVectorsSentMaxMs = 0.0;
+    uint64_t m_statMotionSent[4] = {};
+    uint64_t m_statVectorsAhead = 0;  // before the frame's first piece
 };
 
 #endif

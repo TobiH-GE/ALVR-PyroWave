@@ -79,7 +79,7 @@ impl Control {
 
             request = self
                 .content_control
-                .ui(ui, &mut session_switch_mut["content"], false)
+                .content_ui(ui, &mut session_switch_mut["content"], false)
                 .or(request);
         }
 

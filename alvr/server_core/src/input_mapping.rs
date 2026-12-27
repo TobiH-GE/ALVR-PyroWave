@@ -530,6 +530,10 @@ pub struct ButtonMappingManager {
     mappings: HashMap<u64, Vec<BindingTarget>>,
     binary_source_states: HashMap<u64, bool>,
     hysteresis_states: HashMap<u64, HashMap<u64, bool>>,
+    // Source buttons already reported as not mapped: logged once each. The visionOS client sends an
+    // unmapped button with every input update, which logged ~400 lines/s (2026-12-13: 50 000 in one
+    // session) and kept the dashboard busy redrawing its log (36-57 % of a core).
+    reported_unmapped: HashSet<u64>,
 }
 
 impl ButtonMappingManager {
@@ -543,6 +547,7 @@ impl ButtonMappingManager {
             mappings: automatic_bindings(source, &button_set, button_mapping_config),
             binary_source_states: HashMap::new(),
             hysteresis_states: HashMap::new(),
+            reported_unmapped: HashSet::new(),
         }
     }
 
@@ -572,6 +577,7 @@ impl ButtonMappingManager {
             mappings,
             binary_source_states: HashMap::new(),
             hysteresis_states: HashMap::new(),
+            reported_unmapped: HashSet::new(),
         }
     }
 
@@ -652,11 +658,14 @@ impl ButtonMappingManager {
                     value: destination_value,
                 });
             }
-        } else {
+        } else if self.reported_unmapped.insert(source_button.path_id) {
             let button_name = BUTTON_INFO
                 .get(&source_button.path_id)
                 .map_or("Unknown", |info| info.path);
-            info!("Received button not mapped: {button_name}");
+            info!(
+                "Received button not mapped: {button_name} (id {}; reported once)",
+                source_button.path_id
+            );
         }
 
         destination_buttons

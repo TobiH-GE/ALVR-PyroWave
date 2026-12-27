@@ -20,7 +20,7 @@
 #define ALVR_XR_VSYNC_EVENT_NAME L"Local\\ALVR_OpenXR_Vsync" // auto-reset, set by the host
 #define ALVR_XR_FRAME_EVENT_NAME L"Local\\ALVR_OpenXR_Frame" // auto-reset, set by the runtime
 #define ALVR_XR_MAGIC 0x52584c41u                          // "ALXR"
-#define ALVR_XR_VERSION 5u
+#define ALVR_XR_VERSION 6u
 
 struct AlvrXrPose {
     float orientation[4]; // x, y, z, w
@@ -119,6 +119,9 @@ struct AlvrXrFrame {
     uint32_t hasProjection;
     uint32_t layerCount;                    // layers over the projection, in the app's order
     AlvrXrLayer layers[ALVR_XR_MAX_LAYERS];
+    // v6 (2026-12-11): the frame's HUD key, alvr_foveation.dll's number of the game's Submit, read
+    // from its mapping in the game's process (GameHudShared.h, ALVR_HUD_KEY_MAPPING_PREFIX); 0: none.
+    uint64_t hudKey;
 };
 
 struct AlvrXrShared {

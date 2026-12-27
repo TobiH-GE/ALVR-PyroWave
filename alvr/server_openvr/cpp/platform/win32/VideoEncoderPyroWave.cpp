@@ -1,12 +1,15 @@
 #ifdef ALVR_PYROWAVE
 
 #include "VideoEncoderPyroWave.h"
+#include "HudMaskMonitor.h"
+#include "ServerFrameGen.h"
 
 #include "alvr_server/Logger.h"
 #include "alvr_server/Settings.h"
 #include "alvr_server/bindings.h"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -160,6 +163,17 @@ void VideoEncoderPyroWave::LoadApi() {
     );
     resolve(m_api.encoder_get_mapped_raw_bitstream, "pyrowave_encoder_get_mapped_raw_bitstream");
     resolve(m_api.encoder_destroy, "pyrowave_encoder_destroy");
+    // Optional (Video -> Encoder -> PyroWave -> Quality target): no error when it is missing.
+    m_api.encoder_set_quality_threshold
+        = reinterpret_cast<decltype(m_api.encoder_set_quality_threshold)>(
+            reinterpret_cast<void*>(
+                GetProcAddress(m_api.module, "pyrowave_encoder_set_quality_threshold")
+            )
+        );
+    // Optional too (... -> Weight detail for the headset).
+    m_api.encoder_set_viewing_model = reinterpret_cast<decltype(m_api.encoder_set_viewing_model)>(
+        reinterpret_cast<void*>(GetProcAddress(m_api.module, "pyrowave_encoder_set_viewing_model"))
+    );
     if (missing) {
         throw MakeException("PyroWave: the DLL does not match the header this was built with");
     }
@@ -265,6 +279,47 @@ void VideoEncoderPyroWave::Initialize() {
     if (res != PYROWAVE_SUCCESS) {
         ReleaseResources();
         throw MakeException("PyroWave: encoder_create failed (error %d)", res);
+    }
+    // Which detail the rate control leaves out first. PyroWave's default is a monitor of 65 pixels
+    // per degree; the stream has about 39 in the middle of the picture on Vision Pro (38.6 measured
+    // from its field of view, 2026-12-25) and fewer outside. The gain hardly depends on the exact
+    // value (12 instead of 19.3 cycles per degree: within 1 dB).
+    if (Settings::Instance().m_pyroWaveHeadsetWeights) {
+        constexpr float kNyquistCpd = 19.3f;
+        // As much as luma: with PyroWave's 0.6 the bits would move from chroma to luma.
+        constexpr float kChromaWeight = 1.0f;
+        // 2^-0.75: three buckets down, so a quality target gives frames of about the same size as
+        // with the default weights (offline: cockpit 1.28 against 1.24 bpp at 52).
+        constexpr float kWeight = 0.5946f;
+        if (!m_api.encoder_set_viewing_model) {
+            Warn("PyroWave: \"Weight detail for the headset\" is on, but the DLL has no "
+                 "pyrowave_encoder_set_viewing_model (pyrowave-patches/0006)\n");
+        } else if (m_api.encoder_set_viewing_model(m_encoder, kNyquistCpd, kChromaWeight, kWeight)
+                   != PYROWAVE_SUCCESS) {
+            Warn("PyroWave: the weights for the headset were refused by the DLL\n");
+        } else {
+            Info("PyroWave: rate control weighted for the headset (%.1f pixels per degree)\n",
+                 2.0f * kNyquistCpd);
+        }
+    } else {
+        Info("PyroWave: rate control with PyroWave's own weights (PC monitor)\n");
+    }
+    // Quality target: easy frames come out smaller than the limit (the bitstream format is the
+    // same, so the headset needs nothing).
+    const uint32_t qualityThreshold = Settings::Instance().m_pyroWaveQualityThreshold;
+    if (qualityThreshold != 0) {
+        if (!m_api.encoder_set_quality_threshold) {
+            Warn("PyroWave: the quality target is on, but the DLL has no "
+                 "pyrowave_encoder_set_quality_threshold (pyrowave-patches/0004); every frame is "
+                 "filled up to the limit\n");
+        } else if (m_api.encoder_set_quality_threshold(m_encoder, qualityThreshold)
+                   != PYROWAVE_SUCCESS) {
+            Warn("PyroWave: quality target %u refused by the DLL\n", qualityThreshold);
+        } else {
+            Info("PyroWave: quality target %u (frames that are easy to code come out smaller than "
+                 "the limit)\n",
+                 qualityThreshold);
+        }
     }
 
     // Sharing a fence from D3D11 to Vulkan is the well supported direction.
@@ -521,6 +576,182 @@ bool VideoEncoderPyroWave::PlanPackets(
     return true;
 }
 
+void VideoEncoderPyroWave::NoteSentFrame(uint64_t targetTimestampNs) {
+    auto bucket = [](double ms) { return ms < 1 ? 0 : ms < 7 ? 1 : ms < 13 ? 2 : ms < 17 ? 3 : ms < 23 ? 4 : 5; };
+    const auto now = std::chrono::steady_clock::now();
+    if (m_diagLastTimestamp != 0) {
+        if (targetTimestampNs < m_diagLastTimestamp) {
+            ++m_diagBackwards;
+        } else {
+            ++m_diagStamp[bucket((targetTimestampNs - m_diagLastTimestamp) / 1e6)];
+        }
+        ++m_diagSend[bucket(std::chrono::duration<double, std::milli>(now - m_diagLastSend).count())];
+    }
+    m_diagLastTimestamp = targetTimestampNs;
+    m_diagLastSend = now;
+    static auto reportAt = now;
+    if (now - reportAt >= std::chrono::seconds(5)) {
+        reportAt = now;
+        auto& a = m_diagStamp;
+        auto& b = m_diagSend;
+        Info(
+            "Server frame interpolation timing: time stamp steps <1 ms %u, 1-7 %u, 7-13 %u, 13-17 %u, 17-23 %u, >23 %u, backwards %u | sent after <1 ms %u, 1-7 %u, 7-13 %u, 13-17 %u, 17-23 %u, >23 %u\n",
+            a[0], a[1], a[2], a[3], a[4], a[5], m_diagBackwards, b[0], b[1], b[2], b[3], b[4], b[5]
+        );
+        std::memset(m_diagStamp, 0, sizeof(m_diagStamp));
+        std::memset(m_diagSend, 0, sizeof(m_diagSend));
+        m_diagBackwards = 0;
+    }
+}
+
+void VideoEncoderPyroWave::CaptureForServerFrames(ID3D11DeviceContext* context, bool field) {
+    if (!m_frameGen || !m_frameGen->Fast()) {
+        return;
+    }
+    m_frameGen->CaptureFlow(context, m_motion.get(), field);
+    m_context4->Signal(m_fence.Get(), ++m_fenceValue);
+    context->Flush();
+}
+
+int VideoEncoderPyroWave::PollServerField(bool wait) {
+    if (!m_fieldPending) {
+        return -1;
+    }
+    const int r = m_motion->PollField((uint16_t)m_geometry.stripe_count(), m_packetBytes, wait);
+    if (r == 0) {
+        return 0;
+    }
+    m_fieldPending = false;
+    if (r == 1) {
+        ID3D11DeviceContext* context = m_d3dRender->GetContext();
+        m_frameGen->CaptureFlow(context, m_motion.get(), true, m_fieldSlot, false);
+        // The in-betweens' D3D12 work waits for this.
+        m_context4->Signal(m_fence.Get(), ++m_fenceValue);
+        context->Flush();
+        ++m_statField;
+    }
+    return 1;
+}
+
+bool VideoEncoderPyroWave::SendServerFrame(bool generated, float t, uint64_t targetTimestampNs, double spanNs, int slot) {
+    if (m_failed || !m_image || !m_frameGen || !m_frameGen->HaveNewest()) {
+        return false;
+    }
+    // The headset finds the frame's pose only by its exact time stamp: the received pose's nearest
+    // to this display's (without one it draws the frame fixed to the head); the moment the frame
+    // shows moves with it.
+    const uint64_t asked = targetTimestampNs;
+    const uint32_t method = Settings::Instance().m_serverFrameGenerationMethod;
+    // "In-betweens in the game frame's view": made in the newer game frame's view, exactly as the
+    // headset's own interpolation makes them, and sent with that frame's time stamp minus 7 ns plus
+    // 1 ns per in-between (in order, before the frame itself), so the headset reprojects them from
+    // its pose (ClientCoreContext::report_compositor_start). Until 2026-12-15 in the older frame's
+    // view: the picture outside the centre seemed bent sideways.
+    bool gameView = false;
+    if (generated && method == 0 && Settings::Instance().m_serverFrameGenerationGameView && m_frameGen->Fast()
+        && m_frameGen->FieldReady(slot) && m_pairOlderNs != 0 && m_pairOlderNs < targetTimestampNs) {
+        gameView = true;
+        if (m_gameViewPair != m_pairOlderNs) {
+            m_gameViewPair = m_pairOlderNs;
+            m_gameViewCount = 0;
+        }
+        targetTimestampNs = m_pairNewerNs - 8 + (++m_gameViewCount);
+        if (m_gameViewCount > 7 || m_pairNewerNs <= targetTimestampNs) {
+            // (more in-betweens than the headset looks back for: never with 2x or 3x)
+            gameView = false;
+            targetTimestampNs = asked;
+        }
+    }
+    if (generated && !gameView) {
+        const auto pose = PyroWaveMotion::NearestPoseTimestampIfAny(targetTimestampNs, 6'000'000);
+        if (!pose) {
+            // No pose for it: the headset would draw it fixed to the head. Not sent (that display
+            // shows the frame before once more). (Until 2026-12-14 a pose at exactly the asked
+            // time was taken for none: no in-between went out once they came from the poses.)
+            ++m_statNoPose;
+            return false;
+        }
+        targetTimestampNs = *pose;
+        if (spanNs > 0) {
+            t += (float)((double(targetTimestampNs) - double(asked)) / spanNs);
+        }
+    }
+    ID3D11DeviceContext* context = m_d3dRender->GetContext();
+    if (m_frameGen->Fast()) {
+        // On the D3D12 queue of high priority: after everything queued so far, then the encode.
+        const uint64_t waitValue = m_fenceValue;
+        const uint64_t copied = ++m_fenceValue;
+        // Interpolation: the head rotation as far as the display's pose is (not the time's share).
+        float rotationT = -1.0f;
+        if (gameView) {
+            rotationT = ServerFrameGen::kNewerView;
+            ++m_statGameView;
+        } else if (generated && method == 0 && m_pairOlderNs < targetTimestampNs && targetTimestampNs < m_pairNewerNs) {
+            rotationT = PyroWaveMotion::RotationFraction(m_pairOlderNs, targetTimestampNs, m_pairNewerNs, t);
+            ++m_statRotation;
+            m_statRotationOff += std::abs(rotationT - t);
+        }
+        const int written = m_frameGen->MakeFast(generated, method == 0, t, waitValue, copied, slot, rotationT);
+        if (written == 0) {
+            // Nothing written: the texture holds an older picture, which must not go out.
+            ++m_statNotWritten;
+            return false;
+        }
+        if (generated) {
+            ++(written >= 2 ? m_statMade : m_statFallback);
+            if (written == 3) {
+                ++m_statMadeClient;
+            }
+        }
+        m_externalCopiedValue = copied;
+    } else if (generated && (slot < 0 || slot == m_frameGen->Newest())
+        && m_frameGen->Make(context, m_sharedTexture.Get(), m_motion.get(), method == 0, t)) {
+        ++m_statMade;
+    } else {
+        if (generated) {
+            ++m_statFallback;
+        }
+        m_frameGen->CopyNewest(context, m_sharedTexture.Get(), slot);
+    }
+    static auto reportAt = std::chrono::steady_clock::now();
+    if (std::chrono::steady_clock::now() - reportAt > std::chrono::seconds(5)) {
+        reportAt = std::chrono::steady_clock::now();
+        Info(
+            "Server frame interpolation: %llu frames made (%llu with the headset's field and choice), %llu as the game's frame again (no flow yet), %llu game frames held for their in-betweens (%llu with the field made), %llu not sent (no pose for their time), %llu not sent (the GPU queue behind)\n",
+            (unsigned long long)m_statMade, (unsigned long long)m_statMadeClient, (unsigned long long)m_statFallback,
+            (unsigned long long)m_statHeld, (unsigned long long)m_statField,
+            (unsigned long long)m_statNoPose, (unsigned long long)m_statNotWritten
+        );
+        if (m_statGameView > 0) {
+            Info("Server frame interpolation: %llu in-betweens in the game frame's view (reprojected by the headset from its pose)\n",
+                 (unsigned long long)m_statGameView);
+            m_statGameView = 0;
+        }
+        if (m_statRotation > 0) {
+            Info("Server frame interpolation: head rotation from the poses for %llu in-betweens, on average %.1f %% of the pair's turn off the time's share\n",
+                 (unsigned long long)m_statRotation, 100.0 * m_statRotationOff / double(m_statRotation));
+            m_statRotation = 0;
+            m_statRotationOff = 0;
+        }
+        double avgMs = 0, maxMs = 0;
+        int count = 0;
+        if (m_frameGen->TakeGpuTime(avgMs, maxMs, count)) {
+            Info("Server frame interpolation: GPU time per frame in between %.2f ms avg, %.2f max (%d frames)\n", avgMs, maxMs, count);
+        }
+    }
+    return TransmitGenerated(targetTimestampNs);
+}
+
+bool VideoEncoderPyroWave::TransmitGenerated(uint64_t targetTimestampNs) {
+    if (m_failed || !m_image) {
+        return false;
+    }
+    m_generatedFrame = true;
+    Transmit(nullptr, 0, targetTimestampNs, false);
+    m_generatedFrame = false;
+    return true;
+}
+
 void VideoEncoderPyroWave::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
@@ -528,13 +759,24 @@ void VideoEncoderPyroWave::Transmit(
     if (m_failed) {
         return;
     }
+    // Server frame interpolation's frame in between: the shared texture as the last Transmit left it.
+    const bool generated = m_generatedFrame;
+    if (generated && !m_image) {
+        return;
+    }
+    // The HUD mask from DLSS for this frame (diagnostics, phase 1; only with its switch file).
+    if (!generated) {
+        HudMaskMonitor::Instance().OnStreamFrame(targetTimestampNs);
+    }
     using Clock = std::chrono::steady_clock;
     const Clock::time_point start = Clock::now();
-    const int gpuTimer = m_gpuTimerActive;
-    m_gpuTimerActive = -1;
+    const int gpuTimer = generated ? -1 : m_gpuTimerActive;
+    if (!generated) {
+        m_gpuTimerActive = -1;
+    }
     // A frame whose composition time is unknown (or stale) counts from here.
     const Clock::time_point ready
-        = m_frameReadyTime <= start && start - m_frameReadyTime < std::chrono::milliseconds(100)
+        = !generated && m_frameReadyTime <= start && start - m_frameReadyTime < std::chrono::milliseconds(100)
         ? m_frameReadyTime
         : start;
 
@@ -547,6 +789,12 @@ void VideoEncoderPyroWave::Transmit(
             Error("%s\n", e.what());
             m_failed = true;
             return;
+        }
+        if (Settings::Instance().m_serverFrameGeneration > 1) {
+            m_frameGen = std::make_unique<ServerFrameGen>();
+            if (!m_frameGen->Initialize(m_device5.Get(), m_sharedTexture.Get(), m_fence.Get())) {
+                m_frameGen.reset();
+            }
         }
         if (Settings::Instance().m_pyroWaveMotionVectors) {
             D3D11_TEXTURE2D_DESC sharedDesc;
@@ -570,7 +818,9 @@ void VideoEncoderPyroWave::Transmit(
     if (gpuTimer >= 0) {
         context->End(m_gpuTimers[gpuTimer].copyStart.Get());
     }
-    context->CopyResource(m_sharedTexture.Get(), pTexture);
+    if (!generated) {
+        context->CopyResource(m_sharedTexture.Get(), pTexture);
+    }
     if (gpuTimer >= 0) {
         GpuTimer& timer = m_gpuTimers[gpuTimer];
         context->End(timer.copyEnd.Get());
@@ -578,11 +828,30 @@ void VideoEncoderPyroWave::Transmit(
         timer.pending = true;
         timer.valid = true;
     }
-    uint64_t copiedValue = ++m_fenceValue;
-    m_context4->Signal(m_fence.Get(), copiedValue);
-    // Vulkan waits for the signal above, so it must reach the GPU now, not at some later flush.
-    context->Flush();
-    if (m_motion) {
+    uint64_t copiedValue = 0;
+    if (generated && m_externalCopiedValue) {
+        // Server frame interpolation's fast path wrote the texture on its D3D12 queue and signals this.
+        copiedValue = m_externalCopiedValue;
+        m_externalCopiedValue = 0;
+    } else {
+        copiedValue = ++m_fenceValue;
+        m_context4->Signal(m_fence.Get(), copiedValue);
+        // Vulkan waits for the signal above, so it must reach the GPU now, not at some later flush.
+        context->Flush();
+    }
+    if (m_frameGen && !generated) {
+        // The last pair's field, if not taken yet: before this frame's flow replaces its own.
+        if (m_fieldPending) {
+            PollServerField(true);
+        }
+        // Server frame interpolation's history: the frame as it is sent.
+        m_capturedSlot = m_frameGen->Capture(context, m_sharedTexture.Get());
+    }
+    // In front of the encode's submission: that takes this thread 0.7-0.9 ms, and the vectors are
+    // what the headset waits for (an in-between needs them a display before the frame itself). The
+    // other order (2026-12-25 to 27) had the picture out 0.4 ms earlier and the vectors that much
+    // later.
+    if (m_motion && !generated) {
         // Optical flow against the previous frame, on its own unit, while PyroWave encodes. Queued
         // after the signal: in front of it, the encode waited for the flow (its input conversion,
         // the flow and the read-back copies), 4-5 ms per frame at 7040x2496 (2026-10-09), and the
@@ -590,6 +859,22 @@ void VideoEncoderPyroWave::Transmit(
         m_motion->Submit(pTexture, targetTimestampNs);
         // Collect polls without flushing.
         context->Flush();
+    }
+    if (m_holdFrame && !generated && m_frameGen) {
+        // Interpolation: this frame goes out after its in-betweens (SendServerFrame). They follow
+        // the headset's method: its field and choice made for this pair once the flow is done
+        // (PollServerField, which CEncoder calls while it sends; waiting here held up the frames
+        // due meanwhile, 2026-12-15).
+        CaptureForServerFrames(context, false);
+        m_fieldPending = m_motion && m_frameGen->Fast();
+        m_fieldSlot = m_capturedSlot;
+        context->Flush();
+        ++m_statHeld;
+        ReleaseInput();
+        return;
+    }
+    if (m_frameGen) {
+        NoteSentFrame(targetTimestampNs);
     }
     uint64_t readValue = ++m_fenceValue;
     const Clock::time_point copySubmitted = Clock::now();
@@ -633,6 +918,10 @@ void VideoEncoderPyroWave::Transmit(
     // The next frame's copy must not overwrite the texture while Vulkan still reads it. This is
     // a GPU-side wait; the CPU does not block here.
     m_context4->Wait(m_fence.Get(), readValue);
+    if (m_frameGen && !generated) {
+        // (behind the wait: the fence value it signals comes after this frame's read)
+        CaptureForServerFrames(context);
+    }
     const Clock::time_point encodeSubmitted = Clock::now();
     // From here on this thread uses neither the composed texture nor the D3D11 context: the copy
     // is queued ahead of anything the present thread records next, and the Wait above keeps the
@@ -689,14 +978,37 @@ void VideoEncoderPyroWave::Transmit(
     Clock::time_point firstQueued = planned;
     // The motion packets go out between two pieces as soon as they are ready, so the frame itself
     // never waits for them.
-    bool motionSent = m_motion == nullptr;
+    bool motionSent = m_motion == nullptr || generated;
+    m_frameReadyForMotion = ready;
     // The motion choice follows the vectors (the GPU makes it right after them).
-    bool choiceSent = m_motion == nullptr;
+    bool choiceSent = m_motion == nullptr || generated;
+    auto noteSent = [&](int what) {
+        m_statMotionSentMs[what] += MsBetween(ready, Clock::now());
+        m_statMotionSent[what]++;
+    };
+    auto noteVectors = [&] {
+        m_statVectorsSentMaxMs = std::max(m_statVectorsSentMaxMs, MsBetween(ready, Clock::now()));
+        noteSent(0);
+    };
+    if (!motionSent) {
+        // Ready already: out before the frame's first piece.
+        motionSent = SendMotionPackets(targetTimestampNs, false, 0.0, true);
+        if (motionSent) {
+            m_statVectorsAhead++;
+            noteVectors();
+        }
+    }
     for (size_t first = 0; first < packetCount;) {
         if (!motionSent && first > 0) {
             motionSent = SendMotionPackets(targetTimestampNs, false);
+            if (motionSent) {
+                noteVectors();
+            }
         } else if (!choiceSent && first > 0) {
             choiceSent = SendChoicePackets(targetTimestampNs, false);
+            if (choiceSent) {
+                noteSent(1);
+            }
         }
         size_t end = first;
         size_t pieceBytes = 0;
@@ -731,6 +1043,19 @@ void VideoEncoderPyroWave::Transmit(
         first = end;
     }
 
+    if (m_motion && !generated) {
+        noteSent(3);
+        if (motionSent) {
+            // With the picture out nothing waits for it any more, except a choice not ready yet.
+            if (!choiceSent) {
+                choiceSent = SendChoicePackets(targetTimestampNs, false);
+                if (choiceSent) {
+                    noteSent(1);
+                }
+            }
+            SendHudPackets(targetTimestampNs);
+        }
+    }
     if (!motionSent || !choiceSent) {
         // Not ready while the frame went out: they still help the headset if they follow
         // closely (it holds the frame back up to a display period for them). The frame is out
@@ -743,16 +1068,20 @@ void VideoEncoderPyroWave::Transmit(
         auto budgetMs = [&] { return std::clamp(0.9 * periodMs - MsBetween(ready, Clock::now()), 4.0, 30.0); };
         if (!motionSent) {
             motionSent = SendMotionPackets(targetTimestampNs, true, budgetMs());
+            if (motionSent) {
+                noteVectors();
+                SendHudPackets(targetTimestampNs);
+            }
         }
         // The choice is ready about 0.5 ms after the vectors: it may take up to the frame period,
         // and at least 1 ms after late vectors (dropping it then lost most choices, 2026-10-10).
         // Waiting much past the period would hold up the next frame.
         const double choiceBudgetMs = std::max(periodMs - MsBetween(ready, Clock::now()), 1.0);
-        if (motionSent && !choiceSent) {
-            SendChoicePackets(targetTimestampNs, true, choiceBudgetMs);
+        if (motionSent && !choiceSent && SendChoicePackets(targetTimestampNs, true, choiceBudgetMs)) {
+            noteSent(1);
         }
     }
-    if (m_motion) {
+    if (m_motion && !generated) {
         // Never sent with a later frame.
         m_motion->DiscardChoice();
         m_motion->ReportIfDue();
@@ -774,7 +1103,29 @@ void VideoEncoderPyroWave::Transmit(
     ReportTiming(phaseMs, frameBytes, packetCount);
 }
 
-bool VideoEncoderPyroWave::SendMotionPackets(uint64_t targetTimestampNs, bool wait, double waitMs) {
+// The HUD mask and its motion, read and packed here (almost 1 ms), so behind the vectors.
+void VideoEncoderPyroWave::SendHudPackets(uint64_t targetTimestampNs) {
+    m_motionBuffer.clear();
+    m_motionSizes.clear();
+    if (!m_motion->CollectHud((uint16_t)m_geometry.stripe_count(), m_packetBytes, m_motionBuffer, m_motionSizes)) {
+        return;
+    }
+    VideoSendPackets(
+        targetTimestampNs,
+        m_motionBuffer.data(),
+        m_motionSizes.data(),
+        (unsigned int)m_motionSizes.size(),
+        true,
+        false,
+        false
+    );
+    m_statMotionSentMs[2] += MsSince(m_frameReadyForMotion);
+    m_statMotionSent[2]++;
+}
+
+// beforeFrame: ahead of the frame's first piece. Flagged as a first piece too, so a frame dropped
+// before does not take these with it; the frame's own first piece starts its byte count again.
+bool VideoEncoderPyroWave::SendMotionPackets(uint64_t targetTimestampNs, bool wait, double waitMs, bool beforeFrame) {
     m_motionBuffer.clear();
     m_motionSizes.clear();
     if (!m_motion->Collect(
@@ -788,9 +1139,10 @@ bool VideoEncoderPyroWave::SendMotionPackets(uint64_t targetTimestampNs, bool wa
         m_motionSizes.data(),
         (unsigned int)m_motionSizes.size(),
         true,
-        false,
+        beforeFrame,
         false
     );
+    m_motion->StartChoice();
     return true;
 }
 
@@ -854,6 +1206,28 @@ void VideoEncoderPyroWave::ReportTiming(
         split += part;
     }
     Info("%s\n", split.c_str());
+    if (m_statMotionSent[0] > 0) {
+        auto avg = [&](int i) { return m_statMotionSent[i] ? m_statMotionSentMs[i] / m_statMotionSent[i] : 0.0; };
+        Info(
+            "PyroWave motion sent, ms after the frame was ready: vectors %.2f avg %.2f max (%llu frames, %llu of "
+            "them before the picture), choice %.2f (%llu), HUD %.2f (%llu), picture's last piece %.2f\n",
+            avg(0),
+            m_statVectorsSentMaxMs,
+            (unsigned long long)m_statMotionSent[0],
+            (unsigned long long)m_statVectorsAhead,
+            avg(1),
+            (unsigned long long)m_statMotionSent[1],
+            avg(2),
+            (unsigned long long)m_statMotionSent[2],
+            avg(3)
+        );
+        for (int i = 0; i < 4; i++) {
+            m_statMotionSentMs[i] = 0.0;
+            m_statMotionSent[i] = 0;
+        }
+        m_statVectorsSentMaxMs = 0.0;
+        m_statVectorsAhead = 0;
+    }
     if (m_statGpuTimed > 0) {
         // The rest of "D3D11 GPU" is waiting: for the frame's own rendering (game and SteamVR's
         // compositor) to finish, and for other work on the graphics queue.

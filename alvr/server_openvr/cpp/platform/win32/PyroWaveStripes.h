@@ -130,6 +130,18 @@ static const uint32_t MotionChoiceMagic = 0x434d5750; // "PWMC"
 static const uint32_t MotionChoiceVersion = 2;
 static_assert(sizeof(MotionHeader) == 32, "MotionHeader layout");
 
+// The game's HUD in a frame, from the alpha channel of the game's picture (HudMask.h in the streamer;
+// 2026-12-26), sent after its motion vectors with the same PacketPrefix and MotionHeader layout.
+// First the HUD's own motion beside the head rotation (magic HudMotionMagic): a vector per tile of
+// cell_pixels x cell_pixels picture pixels, counted from each eye's left edge, how far the HUD moved
+// from the reference frame to this one, coded as the motion vectors of version 2 (1/8 pixel steps);
+// tiles far from any HUD are unreliable. Then the mask (HudMaskMagic): per cell_pixels x cell_pixels
+// (2x2) picture pixels 0 no HUD, 1 next to HUD, 2 HUD. Each row on its own, as runs: a byte value << 6 |
+// (length - 1) for 1-63 cells; low six bits 0x3f: 64 cells and more, how many more as LEB128 after it.
+static const uint32_t HudMaskMagic = 0x484d5750; // "PWMH"
+static const uint32_t HudMotionMagic = 0x4f4d5750; // "PWMO"
+static const uint32_t HudMaskVersion = 1;
+
 // PyroWave's BitstreamSequenceHeader (bitstream.md, "Start of frame header"), built with
 // explicit shifts so it does not depend on how a compiler lays out bitfields.
 inline void make_sequence_header(

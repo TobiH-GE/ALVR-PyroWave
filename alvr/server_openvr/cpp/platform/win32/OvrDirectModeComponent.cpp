@@ -1,4 +1,5 @@
 #include "OvrDirectModeComponent.h"
+#include "HudMaskMonitor.h"
 
 #include <cmath>
 
@@ -173,6 +174,8 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
             // found the frameIndex
             m_prevTargetTimestampNs = m_targetTimestampNs;
             m_targetTimestampNs = pose->targetTimestampNs;
+            // The frame's HUD key (ALVR-Host, DLSS games), for the HUD mask diagnostics.
+            HudMaskMonitor::Instance().NoteSubmit(m_targetTimestampNs);
 
             m_prevFramePoseRotation = m_framePoseRotation;
             m_framePoseRotation.x = pose->motion.orientation.x;

@@ -73,6 +73,9 @@ private:
     // Lets the present thread go on: the composed texture and the D3D11 context are free again.
     // Encoder thread only.
     void ReleaseInput();
+    // Server frame interpolation (method Interpolation): the loop of Run on the headset's display
+    // clock.
+    void RunServerInterpolation();
 
     CThreadEvent m_newFrameReady, m_encodeFinished;
     // Whether the frame in Transmit has released its input yet. Encoder thread only.

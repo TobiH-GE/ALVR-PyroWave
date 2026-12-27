@@ -74,11 +74,28 @@ public:
     bool m_pyroWaveChroma444;
     bool m_pyroWaveIntermediate16Bit;
     bool m_pyroWaveHighPriorityQueue;
+    // Rate control quality threshold (pyrowave_encoder_set_quality_threshold), 0 = off.
+    uint32_t m_pyroWaveQualityThreshold = 0;
+    // Rate control weighted for the headset (pyrowave_encoder_set_viewing_model).
+    bool m_pyroWaveHeadsetWeights = false;
+    // Video -> Server frame interpolation: frames sent per game frame (1 = off) and the stream's
+    // rate (the headset's), in Hz (CEncoder::Run sends the frames in between).
+    uint32_t m_serverFrameGeneration = 1;
+    float m_serverFrameGenerationRate = 0.0f;
+    uint32_t m_serverFrameGenerationMethod = 0; // 0 interpolation, 1 extrapolation
+    bool m_serverFrameGenerationChoice = true;  // "Use motion choice"
+    bool m_serverFrameGenerationGameView = true; // "In-betweens in the game frame's view"
+    // Server frame interpolation with "Use motion choice": the motion choice is made here for it
+    // (with edges, cells following their surroundings, rigid unsure text) whatever Client frame
+    // interpolation's settings say.
+    bool ServerChoice() const { return m_serverFrameGeneration > 1 && m_serverFrameGenerationChoice; }
     bool m_pyroWaveMotionVectors = false;
     bool m_pyroWaveMotionChoice = false;
     bool m_pyroWaveMotionChoiceEdges = false;
     bool m_pyroWaveMotionCompensateRotation = false;
     bool m_pyroWaveMotionRotationHints = false;
+    bool m_pyroWaveMotionPlanes = false;
+    bool m_pyroWaveHudMask = false;
     bool m_pyroWaveMotionSurroundings = false;
     bool m_pyroWaveMotionFromGame = false;
     bool m_pyroWaveMotionChoiceRigidText = false;

@@ -256,6 +256,7 @@ fn is_streaming(client_hostname: &str) -> bool {
 pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
     let old_config = session.openvr_config.clone();
     let settings = session.to_settings();
+    let server_multiplier = server_frame_multiplier(&settings);
 
     let mut controller_is_tracker = false;
     let mut controller_profile = 0;
@@ -393,8 +394,26 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
         pyrowave_chroma_444: settings.video.encoder_config.pyrowave.chroma_444,
         pyrowave_intermediate_16bit: settings.video.encoder_config.pyrowave.intermediate_16bit,
         pyrowave_high_priority_queue: settings.video.encoder_config.pyrowave.high_priority_queue,
+        pyrowave_quality_threshold: settings
+            .video
+            .encoder_config
+            .pyrowave
+            .quality_target
+            .as_option()
+            .copied()
+            .unwrap_or(0),
+        pyrowave_headset_weights: settings.video.encoder_config.pyrowave.headset_weights,
+        server_frame_generation: server_multiplier,
+        server_frame_generation_rate: 0.0, // set at stream start (the stream's rate)
+        server_frame_generation_method: match settings.video.server_frame_interpolation.method {
+            alvr_session::ServerFrameGenerationMethod::Interpolation => 0,
+            alvr_session::ServerFrameGenerationMethod::Extrapolation => 1,
+        },
+        server_frame_generation_choice: settings.video.server_frame_interpolation.motion_choice,
+        server_frame_generation_game_view: settings.video.server_frame_interpolation.game_frame_view,
         // Video → Frame interpolation (the motion vectors, for every codec NVENC or PyroWave encodes).
-        pyrowave_motion_vectors: settings.video.frame_interpolation.motion_vectors,
+        // Server frame interpolation makes its frames from the same optical flow.
+        pyrowave_motion_vectors: settings.video.frame_interpolation.motion_vectors || server_multiplier > 1,
         pyrowave_motion_choice: settings.video.frame_interpolation.motion_choice,
         pyrowave_motion_choice_edges: settings.video.frame_interpolation.motion_choice_edges,
         pyrowave_motion_choice_rigid_text: settings.video.frame_interpolation.motion_choice_rigid_text,
@@ -447,6 +466,8 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
             .video
             .frame_interpolation
             .motion_vectors_rotation_hints,
+        pyrowave_motion_vectors_planes: settings.video.frame_interpolation.motion_vectors_planes,
+        pyrowave_hud_mask_from_game: settings.video.frame_interpolation.hud_mask_from_game,
         controllers_enabled,
         controller_is_tracker,
         body_tracking_vive_enabled,
@@ -897,11 +918,18 @@ fn connection_pipeline(
     // Preferred FPS is what the headset shows; with Frame interpolation -> "Frame generation"
     // SteamVR and the game run at half or a third of it and the headset generates the rest
     // (45 or 30 fps shown at 90 Hz).
+    // Server frame interpolation instead: the headset gets the full rate (it then interpolates
+    // nothing), the game runs at a half or a third of it and the streamer sends the rest.
+    let server_multiplier = server_frame_multiplier(&initial_settings);
     let preferred_fps = initial_settings.video.preferred_fps
-        / match initial_settings.video.frame_interpolation.frame_generation {
-            alvr_session::FrameGeneration::Off => 1.0,
-            alvr_session::FrameGeneration::X2 => 2.0,
-            alvr_session::FrameGeneration::X3 => 3.0,
+        / if server_multiplier > 1 {
+            1.0
+        } else {
+            match initial_settings.video.frame_interpolation.frame_generation {
+                alvr_session::FrameGeneration::Off => 1.0,
+                alvr_session::FrameGeneration::X2 => 2.0,
+                alvr_session::FrameGeneration::X3 => 3.0,
+            }
         };
     let fps = {
         let mut best_match = 0_f32;
@@ -1075,7 +1103,9 @@ fn connection_pipeline(
     new_openvr_config.eye_resolution_height = stream_view_resolution.y;
     new_openvr_config.target_eye_resolution_width = target_view_resolution.x;
     new_openvr_config.target_eye_resolution_height = target_view_resolution.y;
-    new_openvr_config.refresh_rate = fps as _;
+    new_openvr_config.refresh_rate = (fps / server_multiplier as f32) as _;
+    new_openvr_config.server_frame_generation = server_multiplier;
+    new_openvr_config.server_frame_generation_rate = fps;
     new_openvr_config.enable_foveated_encoding = enable_foveated_encoding;
     new_openvr_config.h264_profile = encoder_profile as _;
     new_openvr_config.use_10bit_encoder = enable_10_bits_encoding;
@@ -1103,15 +1133,20 @@ fn connection_pipeline(
     }
     dbg_connection!("connection_pipeline: Got StreamReady packet");
 
-    *ctx.statistics_manager.write() = Some(StatisticsManager::new(
+    let mut statistics_manager = StatisticsManager::new(
         initial_settings.connection.statistics_history_size,
-        Duration::from_secs_f32(1.0 / fps),
+        // The game's frame interval (the virtual vsync paces the game).
+        Duration::from_secs_f32(server_multiplier as f32 / fps),
         if let Switch::Enabled(config) = &initial_settings.headset.controllers {
             config.steamvr_pipeline_frames
         } else {
             0.0
         },
-    ));
+    );
+    // Client frame generation 3x: the game's pose read between two pose arrivals (not with server
+    // frame interpolation, whose in-betweens take their own poses).
+    statistics_manager.set_slow_stream_lead(server_multiplier == 1);
+    *ctx.statistics_manager.write() = Some(statistics_manager);
 
     *ctx.bitrate_manager.lock() =
         BitrateManager::new(initial_settings.video.bitrate.history_size, fps);
@@ -1888,4 +1923,17 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+// Video -> Server frame interpolation: frames the streamer sends per game frame (1 = off). PyroWave
+// only: other codecs keep the game's rate.
+fn server_frame_multiplier(settings: &alvr_session::Settings) -> u32 {
+    if !matches!(settings.video.preferred_codec, alvr_session::CodecType::PyroWave) {
+        return 1;
+    }
+    match settings.video.server_frame_interpolation.frame_generation {
+        alvr_session::ServerFrameGeneration::Off => 1,
+        alvr_session::ServerFrameGeneration::X2 => 2,
+        alvr_session::ServerFrameGeneration::X3 => 3,
+    }
 }

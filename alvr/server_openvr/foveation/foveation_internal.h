@@ -45,6 +45,14 @@ void GuidesStreamlineTick();
 void GuidesLoop();
 // The look-only mode's Submit (the only thing it hooks): the HUD experiment's copies.
 void GuidesSubmit(vr::EVREye eye, const vr::Texture_t* texture);
+// The upscaled color last named to Streamline (type 4): false when none was.
+bool GuidesUpscaled(uint64_t& image, uint32_t& layout, uint32_t& width, uint32_t& height, uint32_t& format);
+// DLSS calls (Streamline's slEvaluateFeature for DLSS) since the game started.
+uint64_t GuidesDlssCalls();
+// foveation_hud_capture.cpp: the HUD capture for the streamer (GameHudShared.h), at every Submit
+// of an OpenVR Vulkan game (OpenComposite's included) while the streamer wants it; numbers every
+// frame for the runtime (the frame's HUD key, see ALVR_HUD_KEY_MAPPING_PREFIX).
+void HudSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureBounds_t* bounds);
 void GuidesTick();
 void GuidesOpenXrExtensions(const char* const* names, uint32_t count);
 void GuidesOpenXrFrame(bool hasDepth, uint32_t width, uint32_t height, float nearZ, float farZ, float minDepth, float maxDepth,

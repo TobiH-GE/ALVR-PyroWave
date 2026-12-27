@@ -1,113 +1,49 @@
 # PyroWave streaming for ALVR on Apple Vision Pro — project overview
 
 This file is identical in all three repositories of the project, so that whoever lands in
-one of them sees the whole picture first.
+one of them sees the whole picture first. State: 2026-12-27.
+
+The settings in use, and recommended, are at the end:
+[Recommended settings](#recommended-settings).
 
 ## What this is
 
 [ALVR](https://github.com/alvr-org/ALVR) streams VR from a Windows PC to a headset. This
 project adds [PyroWave](https://github.com/Themaister/pyrowave) as a video codec for the
-Apple Vision Pro client on a 4 Gbps wired LAN. PyroWave is an intra-only wavelet codec that
-runs entirely on the GPU (Vulkan compute on the PC, Metal on the headset). It trades
-bandwidth for latency: encode and decode take well under a millisecond, at bitrates in the
-gigabits per second.
+Apple Vision Pro client on a wired LAN. PyroWave is an intra-only wavelet codec that runs
+entirely on the GPU (Vulkan compute on the PC, Metal on the headset). It trades bandwidth for
+latency: the encode takes about a millisecond of GPU time, at bitrates around a gigabit per
+second and more.
 
-Target format: 4288x1664, 90 fps, 4:2:0, default 3 bits per pixel (2.7 MB per frame,
-about 1.9 Gbps).
+Around the codec the project has grown to:
+
+- **Client frame interpolation, 2x and 3x**: the game renders 50 or 33.3 frames per second, the
+  headset shows 100. The motion comes from NVIDIA Optical Flow on the streamer.
+- **Foveated rendering in the games** (variable rate shading), a lens mask and upscaling, through
+  a DLL loaded into OpenVR and OpenXR games, with a profile per game.
+- **ALVR-Host**: runs the streamer without SteamVR, with a game launcher ("ALVR Home") in the headset.
+- Lower latency on both ends: stripe pipelining, late frame pickup, a controlled send time of the
+  head pose.
+
+Typical format today: 6240x4992 per eye rendered, 7040x2496 encoded for both eyes together
+(foveated encoding), 4:2:0, at most 2 bits per pixel, 50 fps shown at 100 Hz (2x). That is
+2.7-3.4 MB per frame and 1.1-1.4 Gbps.
 
 ## The three repositories
 
-| Repository | Forked from | What it holds |
+| Repository | Based on | What it holds |
 |---|---|---|
-| `ALVR-PyroWave-private` (streamer) | `ALVR-JPEGXS-private` at `a9f6542` (ALVR 20.14.1) | Windows streamer: the encoder, settings, codec negotiation |
-| `alvr-visionos-pyrowave-private` (client app) | `alvr-visionos-private` at `fb2576a` | visionOS app: vendored PyroWave Metal decoder, glue to the renderer |
-| `alvr-client-core-pyrowave-private` (client core) | `e3fd448`, the submodule commit of `fb2576a` | ALVR's Rust client core, the `ALVR` submodule of the app |
+| `ALVR-PyroWave` (streamer) | ALVR 20.14.1 | Windows streamer: encoder, motion vectors, foveation DLL, ALVR-Host, dashboard |
+| `alvr-visionos-pyrowave` (client app) | alvr-visionos | visionOS app: vendored PyroWave Metal decoder, renderer, frame interpolation |
+| `alvr-client-core-pyrowave` (client core) | ALVR 20.14.1 | ALVR's Rust client core, the `ALVR` submodule of the app |
 
-Streamer and client core are both ALVR 20.14.1, so the protocol matches. The `session` and
-`packets` crates carry byte-identical changes in both, because the settings and
-capabilities are serialized between the two sides.
+Streamer and client core are both ALVR 20.14.1, so the protocol matches. The streamer and the
+app must use PyroWave from the same upstream commit (the bitstream is still a draft upstream):
+`89f7e47d4abbf650c91fae766728af866c5e32a0`. The patches in `pyrowave-patches/` only touch the
+encoder, the bitstream stays the same.
 
-The streamer and the app must use PyroWave from the same upstream commit (the bitstream is
-still a draft upstream): `89f7e47d4abbf650c91fae766728af866c5e32a0`.
-
-## Release pyrowave-2026.09.27 (internal)
-
-First internal release. The three repositories belong together at these commits (tag
-`pyrowave-2026.09.27` in each): streamer and client core as of this overview, the app with the
-client core as its `ALVR` submodule. All of it is ALVR 20.14.1 underneath.
-
-Tested on an RTX 5090 streamer and an Apple Vision Pro over the 4 Gbps wired link, runs 1-13 of
-2026-09-26/27, at 4288x1664, 90 fps, 4 bpp, 32 KB packets:
-
-| | light load (SteamVR home) | game load |
-|---|---|---|
-| total latency p50 | 40-42 ms | 47-51 ms |
-| encoding (streamer's own part) | 3.5-4 ms | 3.5-4 ms + waiting for the game's GPU work |
-| network (transfer of ~3.5 MB) | 6.3 ms | 6.3 ms |
-| frame buffering p50 | ~1 ms | 1-3.5 ms |
-| packets lost / frames dropped | 0 | 0 |
-
-Defaults that matter (all settings are in the dashboard or the app's Advanced Settings):
-- Streamer: preferred codec PyroWave; "Phase-lock frame pacing to headset" on; "aim frames at
-  the headset pickup" off (experimental, and it only moves waiting from frame buffering into game
-  time); UDP send segmentation on.
-- App: Single Frame Buffer, Late Frame Pickup and Tracking Send Phase on.
-
-Known limits:
-- visionOS runs the display at 100 Hz, whatever the app asks for, when the passthrough cameras
-  detect 50 Hz flicker from artificial light (mains-powered lamps in 50 Hz countries;
-  "Passthrough_50Hz_Flicker_Detected" in visionOS). Under a 90 fps stream frames then drift
-  through the display cycle and ~10% of display frames show no new video frame. The app logs it
-  ("Frame rate: ..."). Workarounds: stream at 100 fps (app: Stream refresh rate 100, streamer:
-  preferred fps 100), or light the room without 50 Hz flicker (daylight, flicker-free lamps).
-- visionOS can also hand the app only every second display frame (22.22 ms at 90 Hz, 20.00 ms at
-  100 Hz) and reproject in between. Run 32 (2026-09-30, first long run with the FSR video filter)
-  spent minutes at a time there while the app met its own deadlines (1-2 missed of 450). The
-  client's "frame timing" line shows it as deadline-optimal 22.22 or 20.00; "Frame rate: ..."
-  names it, with the thermal state and the video filter ("Thermal state: ..." on every change).
-  Cause open; the clean test is the same game with Video Filter Bilinear. Up to that run the rate
-  watch and Tracking Send Phase ignored frame intervals over 20 ms, so they missed it.
-- 45 fps on the streamer with the headset at 90 Hz is the game: "game+SteamVR after vsync" 12-17
-  ms misses the 11.1 ms period and the present interval locks to 22.2 ms, with encoder wait 0.
-  The GPU percentage hides it: run 33 (2026-10-01, Bilinear, no throttling by visionOS) read
-  ~84 % at 90 fps and ~44 % at 45 fps, both ~9.5 ms of GPU work per frame, so the game sits at
-  the 11.1 ms budget and drops to half rate whenever a scene gets a little heavier. "Machine
-  load" now prints that directly ("~X ms gpu per frame") and the busiest logical core, for a
-  game held back by one thread. Levers are on the game side: render resolution, game settings.
-  Runs 34/35 (2026-10-01) ruled out downclocking: P0 at 2700-2820 of 3090 MHz in every window.
-  At full clock the GPU was busy 11.7 ms per frame (run 34, 4320x3456 per eye) and 14.7 ms
-  (run 35, 5376x4288), both over the 11.1 ms budget; in run 35 our own D3D11 copy also waited
-  7.8 ms in the GPU queue behind the game. Utilization percentages and their correlations are
-  not evidence against a GPU limit at a halved frame rate; GPU ms per frame is. CPU side:
-  "Machine load" lists the four busiest logical processors with counts over 90 and 70 %, and
-  "Busiest threads: ..." (its own thread, every 5 s) the three busiest threads on the machine
-  with their process plus the foreground process's cores and busiest thread, so a single
-  saturated game thread shows as ~100 % whatever cores Windows spreads it over.
-  Run 36 (same resolution as run 35, heavier scene) settled it: the game's busiest thread at
-  36-77 % (median 64 %), no logical processor over 90 % in any window, and ~14.7 ms of GPU per
-  frame outside vrserver (17.2 ms in the windows under 50 fps). Subnautica at these settings is
-  GPU-bound; no CPU limit. "Machine load" now also gives the foreground process's own GPU share
-  ("foreground ~X ms (N %)") from NVML's per-process samples, which are often empty.
-- The stream has no rate control: PyroWave sends a constant bits per pixel, and at 2.0 bpp and
-  12480x4992 that is ~3.16 Gbps, at the ceiling of a USB 5GbE adapter (USB 3.2 Gen 1, roughly
-  3.2-3.5 Gbps in practice, and it moves between days). Runs 40a/40b (2026-10-02) sat just
-  above it: the latency report's "network" grew to over a second while nothing upstream
-  changed. "network" is not measured: it is the total minus every measured stage, so it holds
-  any queue nothing else counts. With the default "Maximum" streamer send buffer the socket can
-  take hundreds of MB, so such a queue sits in the kernel, the send thread never blocks and no
-  frame is refused; Ethernet flow control (pause frames from the receiving adapter) keeps it
-  lossless. "Video send: ..." (every 5 s) gives the rate handed to the socket, how long the
-  send calls block, the queue to the send thread and refused pieces. Workarounds: lower
-  bits per pixel (1.55 gives ~2.5 Gbps), and/or a bounded "Streamer send buffer size" (Custom,
-  e.g. 12000000 bytes, about three frames) so an overload drops frames instead of queueing.
-- Tracking Send Phase still retreats from its best point in calm phases (it counts frames landing
-  within 0.25 ms of the pickup as misses), and a big step during a load change can make a few
-  percent of frames miss the pickup for one window. Next change: a smaller margin.
-- Under game load a large part of the remaining spread is decode (p50 ~1, p95 ~4 ms).
-- No HDR, no Linux streamer.
-- Diagnostics stay on: the streamer logs its timing split, the D3D11 GPU work and latency
-  percentiles every 5 s to session_log.txt; the app writes Documents/pyrowave_debug.log (32 MB
-  cap).
+ALVR-Host needs an OpenXR runtime of its own for the games (based on VirtualDesktop-OpenXR) and
+OpenComposite for OpenVR games. Both are separate projects, not part of these three repositories.
 
 ## Data path
 
@@ -116,39 +52,36 @@ pipelining on both ends, so the headset decodes a frame while the rest of it is 
 wire:
 
 ```
-SteamVR frame (D3D11, RGBA8)
-  -> FrameRender (composition, color correction, foveated encoding)
+Game frame, from SteamVR or ALVR-Host (D3D11, RGBA8)
+  -> FrameRender (composition, upscaling, color correction, foveated encoding)
   -> VideoEncoderPyroWave: CopyResource into a texture shared with Vulkan (NT handle),
      signal a shared D3D11 fence (odd values)
   -> PyroWave Vulkan: waits on the fence, RGB -> YCbCr BT.709 full range, DWT, rate control,
      packing; signals the fence (even values); D3D11 waits on it before the next copy
+  -> PyroWaveMotion, submitted right after the encode: NVIDIA Optical Flow of this frame against
+     the one before, checked and averaged to one vector per 16x16 pixels
   -> plan_packets (PyroWaveStripes.h): the coded 32x32 blocks, re-ordered by stripe, planned
      into packets of one UDP datagram each; every packet = prefix + frame header + whole blocks
   -> write_packets, in pieces of ~256 KB: each piece is written and queued to the send thread
-     right away (VideoSendPackets, first/last piece flagged), so the first stripes are on the
-     wire while the rest of the frame is still being written
-  -> one ALVR video packet per PyroWave packet, all with the frame's timestamp, is_idr = true
-  -> stream socket (Windows): ~46 datagrams per send call via UDP segmentation offload; the
-     packets are padded to full size so consecutive ones can share a call
-  -> client core reads each datagram with one syscall and hands every packet to the app
-  -> PyroWaveDecoder.swift, network thread: parse the packet straight into the frame's GPU
-     buffers; when the received packets complete more stripes, queue a decode step
-  -> worker queue: pyrowave_frame_decode dequantizes the newly complete block rows and runs
-     the iDWT, level by level, on exactly the tile rows that are now computable; luma goes
-     straight into a 10-bit biplanar CVPixelBuffer, chroma is interleaved stripe by stripe
-  -> after the last packet only the last stripe is left; the finished frame takes the
-     existing frame queue, reprojection and renderer, like a VideoToolbox frame
+     right away, so the first stripes are on the wire while the rest is still being written.
+     Between the pieces the motion vectors go out as soon as they are ready, then the motion
+     choice, then the HUD mask
+  -> stream socket (Windows): many datagrams per send call via UDP segmentation offload
+  -> client core: reassembles each datagram, hands it to the app without waiting for a frame
+  -> PyroWave Metal decoder: uploads the packets, runs dequantisation and the iDWT for every
+     stripe that is complete, the last step when the last packet is in
+  -> renderer: a new frame, or an in-between made from it with the motion, reprojected to the
+     current head pose
 ```
 
 ### Stripes
 
-The picture is cut into stripes of `stripe_height` luma rows (default 64: 26 stripes at
-4288x1664). One tile of the iDWT at level L turns 16 coefficient rows of each band into 32 rows
+The picture is cut into stripes of `stripe_height` luma rows (default 64: 39 stripes at
+7040x2496). One tile of the iDWT at level L turns 16 coefficient rows of each band into 32 rows
 of the next finer level and reads 2 more rows on each side. From that, `PyroWaveStripes.h`
 computes, for the first N rows of the picture, how many coefficient rows every level needs, and
-assigns each block to the first stripe that needs it. Stripe 0 carries the coarse levels (about
-11% of the blocks at 4288x1664); later stripes 3-5% each. The same header, byte for byte, is
-`pyrowave_stripes.hpp` in the client.
+assigns each block to the first stripe that needs it. Stripe 0 carries the coarse levels. The
+same header, byte for byte, is `pyrowave_stripes.hpp` in the client.
 
 ### Wire format
 
@@ -161,15 +94,61 @@ assigns each block to the first stripe that needs it. Stripe 0 carries the coars
   the first frame and again with every IDR the streamer's scheduler asks for.
 - Video packets: `PyroWaveStripes::PacketPrefix` (stripe, stripe count, packet index, packet
   count, data bytes; 16 bytes), then a PyroWave start-of-frame header, then whole coded blocks
-  of that stripe, then zero padding up to the full packet size. Packets are in stripe order and
-  never span stripes; within a stripe the blocks are packed best fit (largest first, then the
-  largest that still fits), which leaves about 0.5% padding. The packet size is Connection >
-  Packet size minus the socket's shard prefix and the video header, so each is one datagram
-  (a single coded block larger than that is still one packet, which the socket splits).
+  of that stripe. Packets are in stripe order and never span stripes. The packet size is
+  Connection > Packet size minus the socket's shard prefix and the video header, so each is one
+  datagram (a single coded block larger than that is still one packet, which the socket splits).
+- Motion packets, extra packets of the frame, recognised by their magic: the vectors (version 2,
+  steps of 1/8 pixel), the motion choice per 8x8 pixels (version 2, run-length coded) and the
+  game's HUD mask with the HUD's own motion (version 1).
 - Every frame is intra coded and reported as an IDR. A lost packet stops the stripe pipeline at
   that point; the frame is finished when its last packet or the next frame arrives, with the
   missing blocks decoded as zero (blurred). Frames missing more than 10% of their packets are
   dropped.
+
+### Rate control
+
+Bits per pixel is an upper bound for every frame, not a target. Two extensions of the encoder
+(`pyrowave-patches/`) make better use of it:
+
+- **Quality target** (0004): also leaves out detail that costs more bytes than it adds quality, so
+  frames that are easy to code come out smaller. At 52, No Man's Sky cockpit scenes took 1.2-1.3
+  instead of 2.0 bits per pixel; ground scenes were unchanged.
+- **Weight detail for the headset** (0006, with upstream's fixes in 0005): the visibility of detail is
+  weighted for the headset's pixels per degree instead of a PC monitor's. At the same size 2 to 3 dB
+  more brightness detail, offline on game recordings.
+
+## Frame interpolation
+
+The streamer sends three things with every frame, all optional:
+
+1. **Motion vectors**, one per 16x16 pixels, from NVIDIA Optical Flow at quarter resolution, checked
+   forward and backward, against their surroundings and for repetitive patterns.
+2. **The motion choice** per 8x8 pixels: follow the vector, the head rotation only, no motion (HUD
+   fixed to the view), or the motion of the plane found from stereo depth.
+3. **The HUD mask from the game**, where a game leaves its HUD in the picture's alpha channel (No
+   Man's Sky under ALVR-Host does), with the HUD's own motion.
+
+With "Predict with Streamer Vectors" the headset shows a new frame at once and moves it forward for
+the displays until the next one, along the motion *to* the next frame, whose vectors arrive before
+its picture. What keeps that even, each a switch in the app:
+
+- the content moves on by exactly the time between two displays (Content Clock Follows the Displays),
+- frames that are ready too early wait (Hold Early Frames),
+- the head pose is sent early enough for the real motion to be there (Wait for the Real Motion),
+- the time kept free for rendering stays below one display (2x/3x: Short Time Reserve).
+
+Measured live on 2026-12-27, 100 Hz, while playing (without loading and leaving the game):
+
+| | displays | stood still | jumped | in-betweens with the real motion | latency p50 |
+|---|---|---|---|---|---|
+| 2x, Aces of Thunder | 18450 | 0 | 0 | 89 % | 72 ms |
+| 2x, No Man's Sky | 7200 | 2 | 15 | 78 % | 75 ms |
+| 3x, No Man's Sky | 6750 | 0 | 8 | 98 % | 95 ms |
+
+While a game loads or ends it delivers no frames for a while, and the picture then stands still.
+
+"Server frame interpolation" (the streamer makes and sends the in-betweens itself) exists as an
+alternative, but costs bandwidth and latency; it is off here.
 
 ## Building
 
@@ -181,257 +160,242 @@ assigns each block to the first stripe that needs it. Stripe 0 carries the coars
 powershell -ExecutionPolicy Bypass -File build_windows.ps1
 ```
 
-It clones or updates the streamer and PyroWave (at the pinned commit), builds PyroWave's DLL
-with Visual Studio 2022, fills `deps\windows\pyrowave` (header, Vulkan headers, DLL, see
-`deps/windows/pyrowave/README.md`) and runs `cargo xtask build-streamer --release --keep-config`.
-Needs Git for Windows, Visual Studio 2022 with C++, CMake 3.27+ and Rust. On a machine that
-never built ALVR add `-PrepareDeps` (installs LLVM for bindgen via Chocolatey; it wipes
-`deps\windows`, so the script runs it before filling the PyroWave folder).
+It clones or updates the streamer and PyroWave (at the pinned commit), applies
+`pyrowave-patches/`, builds PyroWave's DLL with Visual Studio 2022, fills `deps\windows\pyrowave`
+(see `deps/windows/pyrowave/README.md`) and runs
+`cargo xtask build-streamer --release --keep-config`. Needs Git for Windows, Visual Studio 2022
+with C++, CMake 3.27+ and Rust. On a machine that never built ALVR add `-PrepareDeps` (installs
+LLVM for bindgen via Chocolatey; it wipes `deps\windows`, so the script runs it before filling the
+PyroWave folder).
 
-The build log must contain `Building with the PyroWave encoder`; the streamer is in
-`C:\Temp\ALVR-PyroWave-private\build\alvr_streamer_windows`. In the dashboard: Video >
-Preferred codec > PyroWave; Video > Encoder > PyroWave for bits per pixel and stripe height.
-HDR must be off.
+Always build with `--keep-config`: without it the build deletes `session.json`, i.e. all settings
+and the headset's pairing. The build log must contain `Building with the PyroWave encoder`; the
+streamer is in `build\alvr_streamer_windows` of the repository.
+
+The build includes the foveation DLL and ALVR-Host; `alvr/server_openvr/foveation/build.bat` and
+`alvr/server_openvr/host/build.bat` build just those.
 
 ### Client (macOS, for Apple Vision Pro)
 
 `deploy_pyrowave.sh` in the app repository, in a GUI Terminal window (code signing needs the
-unlocked login keychain), like `deploy_test.sh` for JPEG XS:
+unlocked login keychain):
 
 ```
 bash deploy_pyrowave.sh
 ```
 
-It clones or updates the app to `~/dev/alvr-visionos-pyrowave` with its `ALVR` submodule (the
-client core repository), rebuilds the client core framework with `build_and_repack.sh`
-(`SKIP_CORE=1` reuses the last one), checks that its header knows `ALVR_CODEC_PYRO_WAVE`, builds
-the app for visionOS, installs and launches it. DEVICE_UDID and BUNDLE_ID default to the ones
-of `deploy_test.sh`.
+It clones or updates the app with its `ALVR` submodule (the client core repository), rebuilds the
+client core framework with `build_and_repack.sh` (`SKIP_CORE=1` reuses the last one), builds the app
+for visionOS, installs and launches it. DEVICE_UDID and BUNDLE_ID have to fit the headset and the
+signing team.
 
-## What has been checked, and what has not
+## Latency
 
-Checked in the environment the port was written in (Linux, no GPU, no Apple toolchain):
+`Latency, ms p50/p95 ...` in the streamer's log splits the total every 5 s. Medians of the runs above
+(p50, ms):
 
-- Rust: `cargo check` of `alvr_session`, `alvr_packets`, `alvr_server_core`,
-  `alvr_client_core`, `alvr_client_mock` and `alvr_xtask` in the streamer tree, and of
-  `alvr_client_core` in the client core tree.
-- C++: `VideoEncoderPyroWave.cpp`, `CEncoder.cpp` and `alvr_server.cpp` pass a syntax check
-  against the MinGW Windows headers, the Khronos Vulkan headers and PyroWave's `pyrowave.h`.
-  Not built with MSVC, not run.
-- Stripe schedule (`PyroWaveStripes.h`), against PyroWave's own `BlockLayout`: block count and
-  band offsets agree, and for every intermediate decode step the iDWT tiles only read
-  coefficient rows already received and LL rows the coarser level already produced, apron and
-  edge mirroring included, and the last step covers everything. 8 resolutions x 4:2:0/4:4:4 x
-  stripe heights 32-256.
-- Stream socket (`cargo test -p alvr_sockets`): a frame of PyroWave-like packets plus a large
-  one sent segmented, one by one, and with Windows refusing, gives the same datagrams on the
-  wire, in less than a tenth of the calls when segmented, every call obeying the equal size rule;
-  the single-call receive path reassembles every packet and header from them.
-- Packet path, with synthetic encoder output: the streamer's packetizer and the client's parser
-  (the same code the app runs), against PyroWave's own `BitstreamParser`: every packet parses
-  on its own, every block arrives once and in its stripe, packets fit the datagram, the parsed
-  data matches, and under random packet loss "stripes complete" never includes a stripe with a
-  lost block. Also: another frame's packets, truncated and random data, payload overflow, an
-  all-zero frame.
-- Both tests are in the streamer repository, `alvr/server_openvr/cpp/tools/pyrowave_stripes_test`
-  (`bash run.sh /path/to/pyrowave`, no GPU needed). Run them after touching the schedule.
-- Client C header: generated with cbindgen; the new names are `ALVR_CODEC_PYRO_WAVE` and
-  `encoder_pyrowave`. Xcode project: parses, and the sources are in the app target.
+| | total | game | encoding | network | decode | frame buffering | client compositor | vsync queue |
+|---|---|---|---|---|---|---|---|---|
+| 2x, Aces of Thunder | 72 | 27 | 6 | 4 | 5 | 4 | 3 | 23 |
+| 2x, No Man's Sky | 75 | 27 | 6 | 3 | 5 | 8 | 3 | 23 |
+| 3x, No Man's Sky | 95 | 37 | 8 | 3 | 5 | 16 | 3 | 22 |
 
-Not checked: nothing here has been compiled for or run on Windows with a GPU, or on
-visionOS: in particular the Objective-C++ and Metal parts of the progressive decoder
-(`pyrowave_decoder.mm`, the patched shaders) and the Swift code. First things to watch on a
-real run:
+- **game** contains a whole frame period of the game (20 ms at 2x, 30 ms at 3x).
+- **frame buffering** (decoded, waiting for the pickup) is partly intended with frame interpolation:
+  "Wait for the Real Motion" and "Head Room" keep that much in hand.
+- **vsync queue** contains visionOS's fixed 17.7 ms from the rendering deadline to the display.
+- **network** is not measured but the total minus every measured stage, so it also holds any queue
+  nothing else counts.
 
-- the streamer log lines starting with `PyroWave:` (device, queue priority, stripes and packet
-  size; per 5 s: fps, Mbps, frame size, encode time, packets per frame),
-- `Frame pacing` (per 5 s: present interval, game+SteamVR from our vsync to the next Present,
-  time inside Present and waiting for the encoder, vsync wait and step) and `Machine load` (per
-  5 s: CPU of the machine and of vrserver, GPU total and vrserver's share via NVML). With both,
-  a slow phase shows whether we hold SteamVR up, the GPU is full, or neither (then the game's
-  CPU side). At stream start, `Video send thread:` and `CEncoder: encoder thread` say whether
-  the two threads were pinned to the performance cores and taken out of power throttling (on a
-  hybrid CPU; ported from the JPEG XS streamer, where an efficiency core made each send ~3x and
-  a throttled one ~7x slower),
-- the app log lines starting with `PyroWave:` (per 5 s: frames shown, dropped, incomplete and
-  packets lost, receive time and "last packet to decoded", the tail the stripe pipeline is
-  meant to keep short),
-- `Drawable:`, `Drawable eye N:` and `Stream eye N:` at stream start: the rate map's sizes, the
-  real view FOV, the center pixels per degree of the drawable (what the headset can show) and of
-  the stream (its full-resolution FFE center), and stream/drawable (about 1 means matched; above
-  1 the app scales the stream down). "Max Render Quality" (app setting, off by default) renders
-  at render quality 1.0, 6262x5020 per eye instead of 4338x3478; the streamer's resolution then
-  has to go up to match (6240x4992). Every 10 s `Rate map:` says whether the rate map changed and
-  where its full-rate center was: a map that followed the gaze would be the data for gaze-driven
-  foveated encoding (believed static for CompositorServices apps; Apple's gaze-driven Foveated
-  Streaming framework decodes the stream itself via CloudXR),
-- "Video Filter" and "Sharpen" (app settings, Metal renderer, applied within a second while
-  streaming): the filter that resamples the video frame into the drawable is Bilinear (the
-  default), Bicubic (Catmull-Rom, nine bilinear reads) or FSR (AMD FSR 1 EASU on luma, 12 texel
-  reads, edge-directed so diagonals do not staircase; chroma bicubic; Apple's private RGB-sampled
-  formats fall back to bicubic). "Sharpen" adds contrast adaptive sharpening of the luma (after
-  AMD's CAS, strength 0-1) against the softening of low bits per pixel; with FSR that pairs
-  EASU with a sharpening pass as FSR 1 does (there RCAS, here CAS). All of it only changes how the decoded
-  frame is displayed; it adds no information,
-- colors, and seams between stripes: a seam would mean a decode step ran before its inputs
-  were complete,
-- PyroWave frames go through the shader's BT.709 full range transform, not the private YCbCr
-  texture formats VideoToolbox frames use.
+Without frame interpolation, at 90 fps, the total was 40-42 ms under light and 47-51 ms under game load
+(September 2026, 4288x1664, 4 bits per pixel).
 
-## Latency: settings and diagnostics
+What the settings do:
 
-First real run: everything worked; the dashboard showed Encoding ~5 ms and Frame Buffering ~11 ms.
+- **Single Frame Buffer** (app): always the newest decoded frame. PyroWave frames are all intra
+  coded, so dropping one is harmless.
+- **Late Frame Pickup** (app): picks the video frame just before visionOS's rendering deadline, with a
+  margin that adjusts itself.
+- **Tracking Send Phase** (app): sends the head pose as late in the display cycle as the stream
+  allows. Needs "Phase-lock frame pacing to headset" on and "aim frames at the headset pickup" off in the
+  streamer; both would steer the same thing.
+- **Phase-lock frame pacing to headset** (streamer): aligns the virtual vsync with the arrival of the
+  head poses, so the phase between the two clocks does not vary by session.
 
-**Frame Buffering** (`video_decoder_queue`: frame decoded -> renderer picks it up). 11 ms is one
-display period: the frame waited a whole cycle. Two causes, both fixed as in the JPEG XS client:
+## Logs
 
-- The renderers took the *oldest* of up to two queued frames and even held frames back to let the
-  queue refill, so with two queued the frame shown was always one behind. App setting **Single
-  Frame Buffer** (Advanced Settings, on by default): always the newest frame, older ones dropped.
-  Measured with JPEG XS: Frame Buffering 12.3 -> 1.1 ms p50, total latency 61.6 -> 50.5 ms.
-  PyroWave frames are all intra coded, so dropping one is harmless.
-- App setting **Late Frame Pickup** (on by default, Metal renderer): picks the video frame just
-  before visionOS's rendering deadline instead of at `optimalInputTime`, with a self-adjusting
-  margin. Frames that arrive in that window are shown one cycle earlier. JPEG XS: total
-  61.6 -> 58.5 ms. The app logs `frame timing` and `late frame pickup` lines every 450 frames.
-- Streamer: **Phase-lock frame pacing to headset** (Video, on by default) aligns SteamVR's virtual
-  vsync with the tracking arrival, so the phase between the two 90 Hz clocks no longer varies by
-  session (JPEG XS: 50.5 vs 61.6 ms total, depending on the session). **Phase-lock: aim frames at
-  the headset pickup** (off by default, experimental) closes the loop on Frame Buffering itself;
-  it logs each step to `C:\Temp\alvr_phase_lock.log`.
+- Streamer, `session_log.txt`: lines starting with `PyroWave` (frame rate, bitrate, timing of every stage,
+  GPU passes, motion vectors), `Latency`, `Frame pacing`, `Machine load` (CPU, GPU and GPU ms per
+  frame) and `Video send`, every 5 s. ALVR-Host writes `alvr_host.log` next to it.
+- App, `Documents/pyrowave_debug.log`, every 450 displays: `smoothness` (how far the content moved with
+  each display, and why it stood still or jumped), `real motion`, `late frame pickup`, `GPU split`,
+  `frame timing`. It starts anew with every start of the app; the run before is kept in
+  `pyrowave_debug.prev.log`, older ones are gone.
 
-**Encoding** (frame composed -> packets queued) covers more than PyroWave: the D3D11 composition
-(FrameRender: layers, color correction, foveated encoding) runs on the GPU only after the frame is
-reported composed, and shares the GPU with the game's next frame. The streamer now logs, every
-5 s, where the time goes:
+Tests that need no GPU: `alvr/server_openvr/cpp/tools/pyrowave_stripes_test` (stripe schedule and
+packet path against PyroWave's own parser) and `cargo test -p alvr_sockets`.
 
-```
-PyroWave timing, ms avg/max: wake | copy submit | encode submit | D3D11 GPU | Vulkan GPU | plan | first piece | rest | total
-PyroWave GPU passes: DWT | Quant | Analyze | Resolve | Packing (GPU timestamps, ms per frame)
-```
+## Known limits
 
-`D3D11 GPU` is the composition and the copy (the graphics queue, contended by the game);
-`Vulkan GPU` is PyroWave's encode on its compute queue; `plan` decides which blocks go into which
-packet; `first piece` writes the first ~256 KB of packets and hands them to Rust and the send
-thread, which puts them on the wire; `rest` does the same for the rest of the frame while the first
-pieces are already out. (Up to streamer 4d735407 the whole frame was written first, `packetize`,
-and then handed over, `send`; nothing of the frame was on the wire during those ~2 ms. The
-dashboard's Encoding still ends with the last piece, so the gain shows in network and total.) If `D3D11 GPU` dominates, running SteamVR/the streamer as administrator lets ALVR
-raise the process's GPU scheduling priority to realtime (vrserver.txt says `[GPU PRIO FIX]` when
-it cannot). If `Vulkan GPU` dominates, check the `queue priority` line at stream start.
+- **100 Hz.** visionOS switches the display to 100 Hz, whatever the app asks for, when the cameras
+  detect 50 Hz flicker from artificial light. A 90 fps stream then drifts through the display cycle.
+  Streaming for 100 Hz (Preferred FPS 100) avoids that; daylight or flicker-free lamps do too. The app logs
+  the switch ("Frame rate: ...").
+- **Bandwidth.** Bits per pixel times the encoded size has to fit the link. A USB 5GbE adapter manages
+  roughly 3.2-3.5 Gbps. Above that a queue builds up in the network stack, without any lost frame, and
+  the latency grows. A bounded "Streamer send buffer size" (Custom) makes an overload drop frames instead.
+- **The game's GPU time.** The GPU has 20 ms per frame at 2x and 30 ms at 3x at 100 Hz. `Machine load` shows
+  what is used of it; No Man's Sky takes 15-17 ms at the settings below.
+- **HUD and text.** Areas that only the next frame shows cannot be filled in an in-between, and a HUD drawn
+  over a moving background is hard to separate where the game gives no mask.
+- PyroWave has no HDR here, and there is no Linux streamer.
+- NVIDIA only for the motion vectors (optical flow unit) and foveated rendering.
 
-First measurement (streamer 2c20d008, render target 7296x3200, encoded 4288x1664, ~4.4 MB per
-frame, 32 KB packets), ms avg, without / with a GPU-heavy game running:
+## Recommended settings
 
-| phase | no game | game | cause | fix |
-|---|---|---|---|---|
-| encode submit | 1.6-1.9 | 1.9-2.1 | PyroWave created 4 buffers per frame (2 of frame size) | `pyrowave-patches/0001`: reuse them |
-| packetize | 2.0-2.3 | 2.3-3.1 | read of freshly mapped memory every frame | same patch |
-| D3D11 GPU | 0.01 | 3.3-4.1 | composition waits behind the game on the graphics queue | device GPU thread priority 7; run as admin for the realtime class |
-| Vulkan GPU | 1.2 | 1.2-1.45 | GPU passes 0.3 ms, the rest readback copy and queue hand-over | - |
-| send | 0.6-0.9 | 0.8-1.05 | one allocation per packet | packet buffers recycled from the send thread |
-| total | 5.3-6.5 | 10.3-10.9 | | |
+These are the values in use on 2026-12-27, read from the streamer's `session.json` and the app's
+settings file, and those of the measurements above. The setup: Vision Pro at 100 Hz, wired LAN, RTX 5090. On
+a slower GPU start with a lower resolution. **Bold** values differ from the default.
 
-The packets were also padded to 32 KB for UDP segmentation, ~9% of the bandwidth; padding is now
-only used up to 9216 byte packets. The frame size line now also shows the coded size without
-padding.
+The tables hold the settings this project adds. The original ALVR settings they rely on are in tables of
+their own.
 
-Second run (02ec7ef0): padding gone (coded = sent), encode submit 0.4-0.6 ms. Still open:
-packetize 2.1-2.7 ms and, with a game, D3D11 GPU 3.3-5.5 ms (GPU thread priority 7 was granted
-and made no difference). Found since:
-- packetize: the best-fit search scanned the bucket bitmask from the packet's free space down.
-  At 32 KB packets that is ~120 empty 64-bit words per block, for ~10000 blocks. A second bitmask
-  level (which words are non-empty) makes it a few bit scans: 0.89 -> 0.49 ms on this machine
-  for a 3.7 MB frame, output byte-identical (checked over 432 frame/packet-size combinations).
-- D3D11 GPU: new line `PyroWave D3D11 GPU work: composition ... copy ...` from timestamp
-  queries around FrameRender and the copy. D3D11 GPU minus these is waiting: SteamVR reports the
-  frame composed when the work is submitted, not done, so the tail of the game's own rendering
-  of that frame lands in "Encoding".
-- Client latencies: the streamer now logs `Latency, ms p50/p95 over N frames: total | game |
-  server compositor | encoding | network | decode | frame buffering | client compositor | vsync
-  queue` every 5 s (the dashboard graph's numbers; session_log.txt only gets empty [GRAPH]
-  lines). The app writes its `PyroWave:`, `frame timing`, `late frame pickup` and connection
-  lines to Documents/pyrowave_debug.log (previous run: pyrowave_debug.prev.log).
+### Streamer: Video
 
-Third run (4fbdac34, first one with client latencies), p50 at 5 bpp, 32 KB packets: total
-48-60 ms, game 2.7-9.8, encoding 3.6-9.0, network 6.8-8.8, decode 0.6-2.9, frame buffering
-3.8-8.9, client compositor 3.4-5.1, vsync queue 19.9-23.7.
-- packetize 1.2-1.4 ms (was 2.1-2.7). D3D11 composition 0.13 ms + copy 0.02 ms on the GPU: the
-  3-5 ms of "D3D11 GPU" in some windows are the game's own rendering of that frame, which
-  SteamVR reports as composed before the GPU is done. In those windows encoding (8.7 ms p50) and
-  the encoder's own total (8.8 ms) agree: there is no hidden queue between compose and encode.
-- network is the transfer itself: at the 5 bpp limit (4.36 MB, which heavy scenes hit) the
-  headset receives for 7.3 ms (first to last packet), ~4.7 Gbit/s. Bits per pixel is the lever:
-  each 1 bpp at 4288x1664 is ~0.9 MB, ~1.5 ms on the wire.
-- The send thread copied the whole frame into socket buffers before the first datagram left;
-  it now hands them over in 256 KB chunks. At 32 KB packets a send call holds one datagram, so
-  the segmentation staging copy is skipped there.
-- visionOS switched the display to 100 Hz under the 90 fps stream mid-session (deadline-optimal
-  10.00 ms; ~10% of display frames without a new video frame): the PyroWave path never asked for
-  a display rate. It now does, as the VideoToolbox path always did ("Default" = the stream's rate).
-- vsync queue is visionOS's fixed 17.7 ms from rendering deadline to photons plus the slack of the
-  late pickup. Frame buffering depends on where frames land against the pickup:
-  "Phase-lock: aim frames at the headset pickup" is the setting for that, now that the client
-  shows the newest frame.
+**Encoder > PyroWave** (with Video > Preferred codec: **PyroWave**, a choice this project adds)
 
-## Known limits and next steps
+| Setting | Value | Default |
+|---|---|---|
+| Bits per pixel | **2.0** | 3.0 |
+| Stripe height | 64 | 64 |
+| Full resolution chroma (4:4:4) | off | off |
+| 16-bit intermediate planes | on | on |
+| High priority GPU queue | on | on |
+| Quality target | **on, 52** | off (52) |
+| Weight detail for the headset | on | on |
 
-- **Encoder GPU time (run 20, 4864x1728, 4 bpp).** "encode total" 1.00 ms per frame, of which the
-  readback copy of the bitstream to host memory is 0.65 ms and all compute passes together
-  ~0.33 ms; with the D3D11 composition that is 10-11% of the GPU's time at 90 fps. The copy moves
-  about 4.3 MB (always the whole buffer) at ~6.6 GB/s, slow for PCIe 4.0 x16: worth checking the
-  GPU's link (GPU-Z, Bus Interface). `pyrowave-patches/0003` moves the copy to a transfer queue of
-  its own (the DMA engine) when the GPU has one; the "PyroWave GPU share" line then reports it
-  separately ("readback copy ... on the transfer queue, not counted"). Measured (runs 23-25): the
-  copy takes 0.17-0.35 ms on the transfer queue, the compute passes ~0.34 ms, the Vulkan phase
-  0.71-0.77 ms instead of 1.22-1.31 ms, and the GPU share falls to 4.3-5.1%.
-- **Display at 100 Hz under a 90 fps stream (cause known).** visionOS switches the display to
-  100 Hz when the passthrough cameras detect 50 Hz flicker from artificial light, to compensate for
-  it (reported from visionOS code, "Passthrough_50Hz_Flicker_Detected"); the app cannot ask it
-  away. That fits every run: the switch came 1-45 s after the stream started, not tied to the
-  window, renderer stalls (a forced 60 ms stall kept 90 Hz, run 22 switched without one), thermal
-  state or anything the app requested, and asking for 90 Hz again never brought it back. While it
-  lasts ~10% of display frames have no new video frame and frames drift through the display cycle
-  (the streamer's pickup phase lock shows a lead that creeps up without end); Tracking Send Phase
-  holds. The app logs the switch ("Frame rate: ..."). Workarounds: stream at 100 fps (app:
-  Stream refresh rate 100, streamer: preferred fps 100), or light the room without 50 Hz flicker.
-- **Tracking Send Phase (app setting, off by default, Metal renderer).** The headset sends one
-  pose per display cycle, and the total latency counts from that sample. Frame buffering (a
-  decoded frame waiting for the pickup, 4-8 ms p50 in the third run) means the chain finished that
-  much too early; only the headset can turn it into lower latency, by sampling the pose later.
-  The streamer's "aim frames at the headset pickup" cannot: it starts rendering later but from the
-  same pose, so frame buffering falls by what game time rises. With the setting on, the render
-  thread sends the pose at optimalInputTime + a phase, while it waits anyway (before
-  optimalInputTime or before the late pickup). With Late Frame Pickup, phase 0 is 3-6 ms EARLIER
-  than the old send point (that was after the pickup and the command encoding). The phase is
-  circular and moves either way. It minimises the expected wait: sending delta later turns each
-  measured wait q into (q - delta) mod period, a miss costing nearly a whole period, and the total
-  latency changes by exactly that; over 90 frames it tries every shift around the circle and moves
-  up to 0.5 ms towards the best one, up to 2 ms when the gain is clear (after a load change).
-  Run 12 confirmed it follows the load: in every settled window phase + (game + encoding) was
-  25.2 ms mod the period, and frame buffering p50 came back to ~3 ms after each load change (in
-  10-15 s with 0.5 ms steps, hence the bigger steps). Under game load ~3 ms p50 is the floor the
-  spread sets (p10 ~0.5); a large part of that spread is decode (p50 ~1, p95 ~4 ms).
-  Needs the streamer's "Phase-lock frame pacing to headset" and the pickup phase lock off (both
-  would steer the same thing). Logs `tracking send phase: ...` every ~5 s.
-  Measured 2026-09-27 at 90 Hz (first controller version, stuck at phase 0, i.e. just the earlier
-  send): run 6 without it had frame buffering p50 0.3 / p95 10.9 ms (frames right on the pickup,
-  half of them missing it) and total 46.6 / 57.9; run 7 with it 0.9 / 2.0 and total 39.4 / 39.5,
-  the best so far. Game load differed between the runs, so only the spread is a fair comparison.
-- **Network throughput.** About 2000 datagrams per frame at the default 3 bpp. The send and
-  receive paths from the JPEG XS project are ported: on Windows the streamer hands the stack
-  ~46 datagrams per call (UDP segmentation offload, Connection > "UDP: hand Windows many packets
-  per send call", on by default; falls back to one call per datagram if Windows refuses), and
-  the client reads each datagram with one syscall instead of peek plus read. The JPEG XS project
-  measured the one-call-per-datagram send path capping at 0.4-2.7 Gbit/s. Not measured here;
-  the streamer logs "UDP send segmentation: on" (or why not) after its first frame. Jumbo frames
-  (a larger Connection > Packet size on a network that supports it) would cut the datagram
-  count further and are independent of this.
-- **Copies on the send path.** The frame is copied four times between encoder and socket
-  (packetizer, FFI, socket buffer, segmentation staging), about 11 MB per frame at 3 bpp. On the
-  send thread that is a fraction of a millisecond; worth removing if the send thread shows up.
-- **The encoder still finishes a frame before the first packet leaves.** The encode is short
-  (well under a millisecond), so the stripe pipeline only overlaps transfer and decode.
-- The client runs a GPU submission per completed stripe (26 per frame by default). Larger
-  stripes mean fewer submissions and a longer tail.
-- HDR, and the Linux streamer, are not supported yet (both refuse PyroWave explicitly).
+**Client frame interpolation**
+
+| Setting | Value | Default |
+|---|---|---|
+| Frame generation | **2x** (or 3x, nothing else changes) | Off |
+| Send motion vectors | **on** | off |
+| Send motion choice | on | on |
+| Motion choice: compare edges (HUD and text) | on | on |
+| Motion choice: text with an unsure vector stays rigid | **off** | on |
+| Motion choice: one per generated frame (3x) | on | on |
+| Motion vectors: optical flow level | **Fast** | Slow |
+| Motion vectors: check both directions | on | on |
+| Motion vectors: quarter resolution | **on** | off |
+| Motion vectors: optical flow grid | 4 | 4 |
+| Motion vectors: check against the surroundings | on | on |
+| Motion vectors: check repetitive patterns | on | on |
+| Motion vectors: cut below | 30 % | 30 % |
+| Motion vectors: cells follow their surroundings' surface | **off** | on |
+| Motion vectors: from the game when available (parked) | **on**, without effect in this build | off |
+| Motion vectors: take head rotation out first | off | off |
+| Motion vectors: head rotation as hint | off | off |
+| Motion vectors: planes from stereo depth | **on** | off |
+| HUD mask from the game | on | on |
+
+**Server frame interpolation**: Frame generation Off (default). Without effect then: Method Interpolation, Use
+motion choice on, In-betweens in the game frame's view on (all default).
+
+**Frame pacing**
+
+| Setting | Value | Default |
+|---|---|---|
+| Phase-lock frame pacing to headset | on | on |
+| Phase-lock: aim frames at the headset pickup (experimental) | off | off |
+
+**Encoder > NVENC**, only for HEVC, H.264 and AV1, without effect with PyroWave
+
+| Setting | Value | Default |
+|---|---|---|
+| Foveated QP map | **on**, center **-6**, edge **+4** | off (-4, +3) |
+| Encode eyes separately | off | off |
+| MV-HEVC (both eyes in one stream, experimental) | off | off |
+
+**Original ALVR settings these values rely on**
+
+| Setting | Value |
+|---|---|
+| Preferred FPS | 100 (the rate the headset shows; the game renders a half of it at 2x, a third at 3x) |
+| Transcoding and emulated headset view resolution | Absolute, 6262x5020 (6240x4992 after rounding), both the same |
+| Foveated encoding | on: center size 0.45 x 0.40, center shift 0.40 / 0.10, edge ratio 5 / 6 |
+| HDR, 10 bit | off |
+| Connection > Packet size | 32768 (default 1400) |
+| Connection > Streamer send buffer size | Custom, 8000000 bytes (about two to three frames) |
+| UDP: hand Windows many packets per send call (this project's, Connection) | on (default) |
+| Color correction, client-side foveation, client-side post-processing, client upscaling | off |
+
+### Streamer: Rendering
+
+The whole tab is this project's. Its values apply to every game without a profile of its own (tab
+"Profiles").
+
+| Setting | Value | Default |
+|---|---|---|
+| Foveated rendering (global) | **on** | off |
+| Area | Radial | Radial |
+| Inner / middle / outer radius | 0.30 / 0.40 / 0.50 | 0.30 / 0.40 / 0.50 |
+| Keep horizontal resolution in the first ring | on | on |
+| Center shift X / Y | 0 / 0 | 0 / 0 |
+| Coarsest shading | 4x4 | 4x4 |
+| Eye order override | empty (guessed) | empty |
+| Upscaling (global) | **off** | on |
+| Lens mask | **on**, radius **1.25** | off (1.30) |
+| Lens mask: also through the DLL | on | on |
+
+- Upscaling's values wait unused at their defaults: FSR, render scale 0.80, sharpness 0.70, radius 0.60, sharper
+  textures on at strength 1.00.
+- Games that draw nothing or flicker at 4x4 need a profile with Coarsest shading 2x2 (DOOM VFR).
+
+### App: Advanced Settings
+
+| Setting | Value | Default |
+|---|---|---|
+| Single Frame Buffer | on | on |
+| Late Frame Pickup | on | on |
+| Late Frame Pickup: In-Betweens Start Early | on | on |
+| Tracking Send Phase | on | on |
+| Tracking Send Phase: Head Room | **2.50 ms** | 0.25 ms |
+| Smooth Head Prediction | on | on |
+| Frame Interpolation | **on** | off |
+| Interpolation: Use Server Motion Vectors | on | on |
+| Interpolation: Predict with Streamer Vectors | **on** | off |
+| Predict: Content Clock Follows the Displays | on | on |
+| Predict: Wait for the Real Motion | on | on |
+| 2x/3x: Short Time Reserve | on | on |
+| Predict: Hold Early Frames | **on** | off |
+| Interpolation: Motion of the Previous Frame When Late | on | on |
+| Interpolation: Decode After the In-Between (Test) | off | off |
+| Interpolation: Blend Both Frames | off | off |
+| Interpolation: Motion Choice from Streamer | on | on |
+| Interpolation: Fill Covered Areas from the Previous Frame | **off** | on |
+| Interpolation: HUD Mask (Test) | **on** | off |
+| HUD Mask: Show (Debug) | off | off |
+| Late Frames: Carry Motion Forward | **2.00** | 0.50 |
+| Interpolation Buffer | **Auto** (without effect while Predict is on) | Off |
+| Interpolation: Choose Motion per Pixel | off (Candidates 3, Samples 2x2) | off (3, 2x2) |
+| Max Render Quality | **on** | off |
+| Video Filter | Bilinear | Bilinear |
+| Sharpen | off (Strength **0.30**) | off (0.50) |
+
+**Original settings of the app on the same page**
+
+| Setting | Value | Default |
+|---|---|---|
+| RealityKit renderer | off (needed: everything above is for the Metal renderer) | off |
+| Enable Chroma Keyed Passthrough | off (its color and distances are unused) | off |
+| Force visionOS 1.x eye tracking | off | off |
+| Use Spatial Persona for Face Tracking (Beta) | off | off |
+| Show Face Tracking Debug View (Beta) | off | off |
+| Enable progressive mode | off | off |
+| Dismiss this window on entry | on | on |
+| FoV Scale | **0.97** (a little sharper, at the cost of some field of view; a matter of taste) | 1.00 |
+| Target hand prediction at round-trip latency | off | off |
+| Proximity Chaperone | off | off |
+| Performance HUD | off | off |
+
+"Stream refresh rate" on the app's main page stays at "Default", so the streamer's Preferred FPS decides.

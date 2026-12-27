@@ -119,8 +119,17 @@ bool FrameMotion::SendVectors(uint64_t timestampNs, bool wait, double waitMs, bo
     // follows and starts the frame's byte count again, so the motion does not count as video.
     // Behind the frame neither first nor last, after the frame's count was reported.
     VideoSendPackets(timestampNs, m_buffer.data(), m_sizes.data(), (unsigned int)m_sizes.size(), false, beforeFrame, false);
+    m_motion->StartChoice();
     (beforeFrame ? m_statVectorsBefore : m_statVectorsAfter)++;
     m_statBytes += m_buffer.size();
+    m_buffer.clear();
+    m_sizes.clear();
+    if (m_motion->CollectHud(0, Settings::Instance().m_pyroWavePacketBytes, m_buffer, m_sizes)) {
+        VideoSendPackets(
+            timestampNs, m_buffer.data(), m_sizes.data(), (unsigned int)m_sizes.size(), false, beforeFrame, false
+        );
+        m_statBytes += m_buffer.size();
+    }
     return true;
 }
 

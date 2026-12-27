@@ -16,11 +16,14 @@
 #include <d3d11.h>
 #include <stdint.h>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <wrl.h>
 
 #include "nvof/nvOpticalFlowCommon.h"
 #include "nvof/nvOpticalFlowD3D11.h"
+#include "HudMask.h"
+#include "PlaneMotion.h"
 
 class PoseHistory;
 
@@ -54,6 +57,15 @@ public:
         std::vector<uint32_t>& sizes
     );
 
+    // Queues the motion choice of the frame Collect gave vectors for on the GPU (CollectChoice reads
+    // it). To be called once the vectors are sent: queueing it takes this thread 0.4 ms.
+    void StartChoice();
+
+    // Appends the HUD packets of the frame Collect gave vectors for (setting "HUD mask from the
+    // game"); false when there are none. Not part of Collect: reading and packing the mask takes
+    // this thread almost 1 ms, which the vectors and the choice waited for (2026-12-27).
+    bool CollectHud(uint16_t stripeCount, size_t maxPacketBytes, std::vector<uint8_t>& buffer, std::vector<uint32_t>& sizes);
+
     // For the log every 5 s.
     void ReportIfDue();
 
@@ -70,6 +82,34 @@ public:
         std::vector<uint32_t>& sizes
     );
 
+    // Server frame interpolation: the optical flow of the last Submit on the GPU (R16G16_SINT, S10.5
+    // gray texels, from each block of the newer frame to where it was in the older one), frame
+    // pixels per flow texel, and whether that Submit made one (not the first frame, not with the
+    // head rotation taken out first).
+    ID3D11ShaderResourceView* FlowView() const { return m_outputSrv.Get(); }
+    int FlowFramePixels() const { return m_flowGrid * m_scale; }
+    int FlowScale() const { return m_scale; }
+    bool LastFlowUsable() const { return m_lastFlowUsable; }
+    // The head rotation between the last Submit's two frames from their poses (float2 per cell of
+    // CellPixels picture pixels: newer minus older position), when it was made.
+    ID3D11ShaderResourceView* RotationView() const { return m_lastRotationUsable ? m_rotationView.Get() : nullptr; }
+    int CellPixels() const { return m_cellPixels; }
+    // Server frame interpolation with the headset's method: the field and the motion choice of the
+    // frame just submitted, made now (Collect without sending, waits for the flow up to waitMs).
+    // True when both were made; then FieldTexture (per cell: scene motion .rg, head rotation .ba,
+    // as the headset's motion texture) and ChoiceTexture(n) (per ChoiceBlock pixels: 0 the field,
+    // 1 head rotation only, 2 none, 3 a plane; n = 0 for two thirds back from the newer frame or the
+    // middle, 1 for one third back) hold them until the next frame.
+    bool MakeFieldNow(uint16_t stripeCount, size_t maxPacketBytes, double waitMs);
+    // Without waiting: -1 no frame pending, 0 its flow not done yet, 1 field and choice made, 2 done
+    // without them. wait: as MakeFieldNow (up to 30 ms).
+    int PollField(uint16_t stripeCount, size_t maxPacketBytes, bool wait);
+    ID3D11Texture2D* FieldTexture() const { return m_fieldTexture.Get(); }
+    ID3D11Texture2D* ChoiceTexture(int n) const;
+    int ChoiceCount() const { return m_choicePendingCount; }
+    int CellsPerEye() const { return m_gridWidth / 2; }
+    int GridRows() const { return m_gridHeight; }
+    static int ChoiceBlock();
     // Drops a choice that was not ready while its frame was sent.
     void DiscardChoice();
 
@@ -77,7 +117,19 @@ public:
     // timestamp (the head rotation between two frames) and the views' tangents (left, right, up,
     // down, all positive) as the headset sent them.
     static void SetPoseHistory(std::shared_ptr<PoseHistory> poseHistory);
+    // The received pose's time stamp nearest to timestampNs (within maxDistanceNs), else timestampNs.
+    static uint64_t NearestPoseTimestamp(uint64_t timestampNs, uint64_t maxDistanceNs);
+    static std::optional<uint64_t> NearestPoseTimestampIfAny(uint64_t timestampNs, uint64_t maxDistanceNs);
+    // How far the head's orientation at atNs is along the turn from olderNs to newerNs (0-1, its
+    // rotation projected onto that turn's axis); fallback without the poses or without a turn.
+    static float RotationFraction(uint64_t olderNs, uint64_t atNs, uint64_t newerNs, float fallback);
+    // PoseHistory::TimestampsBetween of the HMD's pose history; false without one.
+    static bool PoseTimestampsBetween(uint64_t olderNs, uint64_t newerNs, std::vector<uint64_t>& out);
     static void SetViewTangents(const float left[4], const float right[4]);
+    // The headset's eye distance (metres), for the planes from stereo depth (PlaneMotion).
+    static void SetIpd(float ipd);
+    // Both frames' poses for PlaneMotion (public: the offline harness times the passes with them).
+    bool PlanePoses(uint64_t olderTimestamp, uint64_t newerTimestamp, PlaneMotion::Poses& out);
     // The game's layer as SteamVR hands it over: per eye uMin, vMin, uMax, vMax in its texture,
     // and the texture's size (for the game's own motion vectors, ApplyGameVectors).
     static void SetLayerBounds(const float bounds[2][4], uint32_t width, uint32_t height);
@@ -150,6 +202,8 @@ private:
     uint64_t m_inputTimestamps[2] = {};
     int m_current = 0;
     bool m_haveReference = false;
+    bool m_lastFlowUsable = false;
+    bool m_lastRotationUsable = false;
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_output;
     NvOFGPUBufferHandle m_outputHandle = nullptr;
@@ -275,6 +329,21 @@ private:
     uint64_t m_statInconsistentCells = 0;
     uint64_t m_statNeighbourhoodCells = 0;
     uint64_t m_statPatternCells = 0;
+    // Setting "Motion vectors: planes from stereo depth" (PlaneMotion): cells whose vector is the
+    // plane's motion (cells .w = PlaneMotion::kPlaneClass), marked for the choice and the field.
+    std::unique_ptr<PlaneMotion> m_plane;
+    std::vector<uint8_t> m_planeCells;
+    uint64_t m_statPlaneCells = 0;
+    uint64_t m_statPlaneFrames = 0;
+
+    // Setting "HUD mask from the game": the HUD in the frame's alpha channel (HudMask), sent after the
+    // vectors.
+    std::unique_ptr<HudMask> m_hudMask;
+    std::vector<int16_t> m_hudMotion;
+    bool m_choiceDue = false;   // Collect gave the vectors, StartChoice not called yet
+    bool m_hudCollect = false;  // Collect gave the vectors, CollectHud not called yet
+    uint64_t m_hudReference = 0;
+    uint64_t m_statHudBytes = 0;
 
     // Motion choice, all on the GPU: the field as the headset makes it from the vectors (head
     // rotation per cell, unreliable cells filled, 3x3 median with the rotation taken out, dead

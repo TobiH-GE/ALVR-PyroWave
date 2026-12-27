@@ -241,6 +241,17 @@ void Hmd::StartStreaming() {
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
 
+#ifdef _WIN32
+    // The rate negotiated with the headset: activate() only knew the one of the stream before.
+    if (this->device_class == vr::TrackedDeviceClass_HMD) {
+        vr::VRProperties()->SetFloatProperty(
+            this->prop_container,
+            vr::Prop_DisplayFrequency_Float,
+            static_cast<float>(Settings::Instance().m_refreshRate)
+        );
+    }
+#endif
+
     if (m_streamComponentsInitialized) {
         return;
     }
@@ -315,6 +326,7 @@ void Hmd::SetViewsConfig(FfiViewsConfig config) {
     GameFoveation::SetViewTangents(leftTangents, rightTangents);
 #ifdef ALVR_PYROWAVE
     PyroWaveMotion::SetViewTangents(leftTangents, rightTangents);
+    PyroWaveMotion::SetIpd(config.ipd_m);
 #endif
 #endif
 

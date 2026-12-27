@@ -27,6 +27,7 @@
 #include "vulkan/vulkan.h"
 
 #include "foveation_internal.h"
+#include "foveation_passes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -280,7 +281,11 @@ PFN_vkCmdSetFragmentShadingRateKHR o_cmdSetFragmentShadingRate = nullptr;
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* alloc,
                                                VkImage* image) {
-    const VkResult result = o_createImage(device, info, alloc, image);
+    VkImageCreateInfo copyable;
+    const VkResult result = o_createImage(device, PassesImageInfo(info, copyable), alloc, image);
+    if (result == VK_SUCCESS && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO) {
+        PassesImage(*image, PassesImageInfo(info, copyable));
+    }
     if (result == VK_SUCCESS && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && info->imageType == VK_IMAGE_TYPE_2D
         && (info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && FindDevice(device)) {
         std::lock_guard<std::mutex> lock(g_vkMutex);
@@ -303,6 +308,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateImageView(VkDevice device, const VkIma
     if (result == VK_SUCCESS && info->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO && FindDevice(device)) {
         std::lock_guard<std::mutex> lock(g_vkMutex);
         g_views[(uint64_t)*view] = { (uint64_t)info->image };
+        PassesView(*view, info);
     }
     return result;
 }
@@ -587,10 +593,15 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateRenderPass(VkDevice device, const VkRe
         if (!Convert(info, pass)) {
             g_passCounts.notConverted++;
         } else if (CreateWithRate(d, device, pass, alloc, renderPass)) {
+            PassesRenderPass(*renderPass, info);
             return VK_SUCCESS;
         }
     }
-    return o_createRenderPass(device, info, alloc, renderPass);
+    const VkResult result = o_createRenderPass(device, info, alloc, renderPass);
+    if (result == VK_SUCCESS && d != nullptr && info != nullptr && info->sType == VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO) {
+        PassesRenderPass(*renderPass, info);
+    }
+    return result;
 }
 
 VkResult CreateRenderPass2(PFN_vkCreateRenderPass2 original, VkDevice device, const VkRenderPassCreateInfo2* info,
@@ -599,10 +610,15 @@ VkResult CreateRenderPass2(PFN_vkCreateRenderPass2 original, VkDevice device, co
     if (d != nullptr && d->khrPasses && info != nullptr && info->sType == VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2) {
         RenderPass2 pass;
         if (Copy(info, pass) && CreateWithRate(d, device, pass, alloc, renderPass)) {
+            PassesRenderPass2(*renderPass, info);
             return VK_SUCCESS;
         }
     }
-    return original(device, info, alloc, renderPass);
+    const VkResult result = original(device, info, alloc, renderPass);
+    if (result == VK_SUCCESS && d != nullptr && info != nullptr && info->sType == VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2) {
+        PassesRenderPass2(*renderPass, info);
+    }
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateRenderPass2(VkDevice device, const VkRenderPassCreateInfo2* info, const VkAllocationCallbacks* alloc,
@@ -702,6 +718,7 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateFramebuffer(VkDevice device, const VkF
         const bool imageless = (info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
         const uint64_t image = !imageless && info->attachmentCount > 0 ? ViewImage(info->pAttachments[0]) : 0;
         g_framebuffers[(uint64_t)*framebuffer] = { info->width, info->height, info->layers, image, patch.slot, imageless };
+        PassesFramebuffer(*framebuffer, info);
     }
     return result;
 }
@@ -809,9 +826,8 @@ VkResult CreateKhrPipelines(Device* d, VkDevice device, VkPipelineCache cache, u
     return result;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
-                                                           const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* alloc,
-                                                           VkPipeline* pipelines) {
+VkResult CreatePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+                         const VkAllocationCallbacks* alloc, VkPipeline* pipelines) {
     Device* d = FindDevice(device);
     if (d == nullptr || count == 0 || infos == nullptr || infos[0].sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
         return o_createGraphicsPipelines(device, cache, count, infos, alloc, pipelines);
@@ -895,6 +911,16 @@ VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateGraphicsPipelines(VkDevice device, VkP
     return result;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                           const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* alloc,
+                                                           VkPipeline* pipelines) {
+    const VkResult result = CreatePipelines(device, cache, count, infos, alloc, pipelines);
+    if (result == VK_SUCCESS && infos != nullptr) {
+        PassesPipelines(count, infos, pipelines);
+    }
+    return result;
+}
+
 // What the game renders into, counted for the log: render pass starts on eye targets (drawing
 // inline, or in secondary command buffers), secondary command buffers by how their target was
 // found.
@@ -916,6 +942,7 @@ std::unordered_map<uint64_t, PassTarget> g_passTargets;
 
 VKAPI_ATTR VkResult VKAPI_CALL Hook_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
     const VkResult result = o_beginCommandBuffer(cmd, info);
+    PassesBeginCommandBuffer(cmd);
     // A secondary command buffer inside a render pass inherits no state from the primary one.
     if (result == VK_SUCCESS && info != nullptr && (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)
         && info->pInheritanceInfo != nullptr) {
@@ -1054,11 +1081,13 @@ const VkRenderPassBeginInfo* OnBeginRenderPass(VkCommandBuffer cmd, const VkRend
 
 VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* begin, VkSubpassContents contents) {
     RenderPassPatch patch;
+    PassesBeginRenderPass(cmd, begin);
     o_cmdBeginRenderPass(cmd, OnBeginRenderPass(cmd, begin, contents, patch), contents);
 }
 
 VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRenderPass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo* begin, const VkSubpassBeginInfo* subpass) {
     RenderPassPatch patch;
+    PassesBeginRenderPass(cmd, begin);
     o_cmdBeginRenderPass2(cmd, OnBeginRenderPass(cmd, begin, subpass != nullptr ? subpass->contents : VK_SUBPASS_CONTENTS_INLINE, patch),
                           subpass);
 }
@@ -1066,6 +1095,7 @@ VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRenderPass2(VkCommandBuffer cmd, const V
 VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRenderPass2Khr(VkCommandBuffer cmd, const VkRenderPassBeginInfo* begin,
                                                      const VkSubpassBeginInfo* subpass) {
     RenderPassPatch patch;
+    PassesBeginRenderPass(cmd, begin);
     o_cmdBeginRenderPass2Khr(cmd, OnBeginRenderPass(cmd, begin, subpass != nullptr ? subpass->contents : VK_SUBPASS_CONTENTS_INLINE, patch),
                              subpass);
 }
@@ -1154,11 +1184,13 @@ const VkRenderingInfo* OnBeginRendering(VkCommandBuffer cmd, const VkRenderingIn
 
 VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRendering(VkCommandBuffer cmd, const VkRenderingInfo* info) {
     RenderingPatch patch;
+    PassesBeginRendering(cmd, info);
     o_cmdBeginRendering(cmd, OnBeginRendering(cmd, info, patch));
 }
 
 VKAPI_ATTR void VKAPI_CALL Hook_CmdBeginRenderingKhr(VkCommandBuffer cmd, const VkRenderingInfo* info) {
     RenderingPatch patch;
+    PassesBeginRendering(cmd, info);
     o_cmdBeginRenderingKhr(cmd, OnBeginRendering(cmd, info, patch));
 }
 
@@ -1309,6 +1341,7 @@ void SetUpDevice(VkPhysicalDevice physical, VkDevice device, bool multiViewport,
     for (auto& p : g_palettes) {
         p = { 8, kPaletteEntries };
     }
+    PassesDevice(device, d.memory, g_getDeviceProcAddr);
     d.key = DispatchKey(device);
     g_deviceCount = index + 1;
     if (khr) {
@@ -1554,6 +1587,7 @@ VkResult CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
 }
 
 VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks* alloc) {
+    PassesDeviceGone(device);
     if (Device* d = FindDevice(device)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         // Its patterns go with it (the game waits for the device to be idle before).
@@ -2110,6 +2144,7 @@ void VulkanOnSubmit(const vr::VRVulkanTextureData_t& data, bool frameEnd) {
         }
         return;
     }
+    PassesFrameEnd(reinterpret_cast<VkQueue>(data.m_pQueue), data.m_nWidth, data.m_nHeight, data.m_nImage);
     g_frames++;
     ProbeFrameEnd(g_patternUses.exchange(0) > 0);
     static ULONGLONG lastCounts = GetTickCount64();

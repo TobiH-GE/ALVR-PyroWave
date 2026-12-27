@@ -182,7 +182,7 @@ impl Control {
                 //fixes "cannot borrow `*session_variants` as mutable more than once at a time"
                 let variant = variant_mut.clone();
                 request = control
-                    .ui(ui, &mut session_variants_mut[&variant], false)
+                    .content_ui(ui, &mut session_variants_mut[&variant], false)
                     .or(request);
             }
         }

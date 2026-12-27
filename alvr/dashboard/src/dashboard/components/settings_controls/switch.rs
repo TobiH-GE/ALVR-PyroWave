@@ -86,7 +86,7 @@ impl Control {
 
             request = self
                 .content_control
-                .ui(ui, &mut session_switch_mut["content"], false)
+                .content_ui(ui, &mut session_switch_mut["content"], false)
                 .or(request);
         } else if super::grey_when_off(&self.nesting_info.path) {
             // Shown greyed out (and not editable) while off.

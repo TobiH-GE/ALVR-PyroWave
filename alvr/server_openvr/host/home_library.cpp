@@ -1074,9 +1074,22 @@ bool LaunchHomeGame(const HomeGame& game, const std::wstring& runtimeJson, HomeL
     }
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(game.executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT, block.data(),
-                        game.workingDir.c_str(), &si, &pi)) {
-        log("home: cannot start %s (%lu)", Narrow(game.executable).c_str(), GetLastError());
+    // The host's DLL directory (SetDllDirectoryW in alvr_host.cpp, for the driver's DLLs) is
+    // inherited by the processes it starts, and it takes the current directory out of their DLL
+    // search: Aces of Thunder loads "win64\steam_api64.dll" relative to it and then said Steam was
+    // not running ("Running NOT from steam - couldn't load library", 2026-12-17). The game starts
+    // with the default search, as from Steam; the host's own setting comes back right after.
+    wchar_t dllDirectory[MAX_PATH] = {};
+    const DWORD dllDirectoryLength = GetDllDirectoryW(MAX_PATH, dllDirectory);
+    SetDllDirectoryW(nullptr);
+    const BOOL started = CreateProcessW(game.executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT,
+                                        block.data(), game.workingDir.c_str(), &si, &pi);
+    const DWORD startError = GetLastError();
+    if (dllDirectoryLength > 0 && dllDirectoryLength < MAX_PATH) {
+        SetDllDirectoryW(dllDirectory);
+    }
+    if (!started) {
+        log("home: cannot start %s (%lu)", Narrow(game.executable).c_str(), startError);
         return false;
     }
     if (processId) {

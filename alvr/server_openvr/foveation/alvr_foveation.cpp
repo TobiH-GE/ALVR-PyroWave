@@ -918,6 +918,9 @@ void OnSubmit(vr::EVREye eye, const vr::Texture_t* texture, const vr::VRTextureB
     if (texture == nullptr || texture->handle == nullptr || (eye != vr::Eye_Left && eye != vr::Eye_Right)) {
         return;
     }
+    // The HUD capture for the streamer's frame interpolation, while it wants it, and the frame's
+    // HUD key for the runtime.
+    HudSubmit(eye, texture, bounds);
     if (GuidesOnly()) {
         GuidesSubmit(eye, texture);
         return;

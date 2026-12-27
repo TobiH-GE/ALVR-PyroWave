@@ -372,8 +372,8 @@ bool FrameRender::Startup() {
         BlendDesc.RenderTarget[i].SrcBlendAlpha = D3D11_BLEND_ONE;
         BlendDesc.RenderTarget[i].DestBlendAlpha = D3D11_BLEND_ZERO;
         BlendDesc.RenderTarget[i].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        BlendDesc.RenderTarget[i].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED
-            | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+        // The alpha as well: a game's may hold where its HUD is (HudMask). Nothing else reads it.
+        BlendDesc.RenderTarget[i].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     }
 
     hr = m_pD3DRender->GetDevice()->CreateBlendState(&BlendDesc, &m_pBlendStateFirst);
@@ -393,7 +393,9 @@ bool FrameRender::Startup() {
         BlendDesc.RenderTarget[i].SrcBlendAlpha = D3D11_BLEND_ONE;
         BlendDesc.RenderTarget[i].DestBlendAlpha = D3D11_BLEND_ZERO;
         BlendDesc.RenderTarget[i].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        BlendDesc.RenderTarget[i].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        // Their alpha is only for blending them; the picture's stays the game's (above).
+        BlendDesc.RenderTarget[i].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED
+            | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
     }
 
     hr = m_pD3DRender->GetDevice()->CreateBlendState(&BlendDesc, &m_pBlendState);

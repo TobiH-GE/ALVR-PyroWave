@@ -30,6 +30,20 @@ struct LatencyLog {
     last_log: Instant,
 }
 
+// Which head pose the game took for its frames (2026-12-16). At 3x (33.3 fps on 100 Hz) the headset
+// sends three poses per game frame, and NMS's frames carried timestamps 20/30/40 ms apart instead of
+// 30 in a third of the frames: a pose a display early, the next one a display late. Per presented
+// frame: when its pose arrived against the virtual vsync that started the frame, and when the pose
+// after it did (the game read its pose between the two), and the frame's timestamp step in tracking
+// intervals.
+struct PoseChoiceLog {
+    matched_ms: Vec<f32>,
+    next_ms: Vec<f32>,
+    steps: [u32; 6],
+    last_target: Duration,
+    last_log: Instant,
+}
+
 impl LatencyLog {
     fn submit(&mut self, sample: [f32; 9]) {
         self.samples.push(sample);
@@ -114,6 +128,13 @@ pub struct StatisticsManager {
     frame_interval: Duration,
     last_throughput_directives: BitrateDirectives,
     latency_log: LatencyLog,
+    // The headset's tracking interval (one pose per display), smoothed, and the last arrival.
+    tracking_interval_s: f64,
+    last_tracking_arrival: Option<Instant>,
+    // Client frame generation 3x (no server frame interpolation): the vsync half a tracking interval
+    // further after the arrival, see slow_stream_extra_lead_s.
+    slow_stream_lead: bool,
+    pose_choice_log: PoseChoiceLog,
 }
 
 impl StatisticsManager {
@@ -152,6 +173,40 @@ impl StatisticsManager {
                 samples: Vec::new(),
                 last_log: Instant::now(),
             },
+            tracking_interval_s: 0.0,
+            last_tracking_arrival: None,
+            slow_stream_lead: false,
+            pose_choice_log: PoseChoiceLog {
+                matched_ms: Vec::new(),
+                next_ms: Vec::new(),
+                steps: [0; 6],
+                last_target: Duration::ZERO,
+                last_log: Instant::now(),
+            },
+        }
+    }
+
+    // On for a stream without server frame interpolation (the game at the stream's rate): the
+    // vsync moves half a tracking interval later when the stream runs at a third of the headset's
+    // rate (client frame generation 3x).
+    pub fn set_slow_stream_lead(&mut self, enabled: bool) {
+        self.slow_stream_lead = enabled;
+    }
+
+    // At 3x the virtual vsync fell 1 ms after a pose arrived (phase_lead_s), and the game read its
+    // pose right at that boundary: the arrival jitter decided between the pose just in and the one
+    // 10 ms older, so frames got timestamps 20/30/40 ms apart (2026-12-16, NMS: 16-37 of 150 frames
+    // each 20 and 40 ms, every "capped" stand on the headset was a 20 ms frame). Half a tracking
+    // interval more puts the read between two arrivals. Only at 3x for now.
+    fn slow_stream_extra_lead_s(&self) -> f64 {
+        if !self.slow_stream_lead || self.tracking_interval_s <= 0.0 {
+            return 0.0;
+        }
+        let ratio = self.frame_interval.as_secs_f64() / self.tracking_interval_s;
+        if (ratio - 3.0).abs() < 0.15 {
+            0.5 * self.tracking_interval_s
+        } else {
+            0.0
         }
     }
 
@@ -162,6 +217,17 @@ impl StatisticsManager {
             .any(|frame| frame.target_timestamp == target_timestamp)
         {
             let now = Instant::now();
+            if let Some(last) = self.last_tracking_arrival {
+                let delta = now.saturating_duration_since(last).as_secs_f64();
+                if delta > 0.004 && delta < 0.05 {
+                    if self.tracking_interval_s <= 0.0 {
+                        self.tracking_interval_s = delta;
+                    } else {
+                        self.tracking_interval_s += (delta - self.tracking_interval_s) * 0.02;
+                    }
+                }
+            }
+            self.last_tracking_arrival = Some(now);
             self.history_buffer.push_front(HistoryFrame {
                 target_timestamp,
                 tracking_received: now,
@@ -302,7 +368,7 @@ impl StatisticsManager {
             self.last_vsync_time += interval;
         }
 
-        let target = arrival + Duration::from_secs_f64(self.phase_lead_s);
+        let target = arrival + Duration::from_secs_f64(self.phase_lead_s + self.slow_stream_extra_lead_s());
         let next_vsync = self.last_vsync_time + interval;
         let mut error_s = if target >= next_vsync {
             (target - next_vsync).as_secs_f64()
@@ -335,6 +401,93 @@ impl StatisticsManager {
             self.last_frame_present_instant = now;
 
             frame.frame_present = now;
+            let matched_arrival = frame.tracking_received;
+            self.log_pose_choice(target_timestamp, matched_arrival, now);
+        }
+    }
+
+    // See PoseChoiceLog.
+    fn log_pose_choice(&mut self, target_timestamp: Duration, matched_arrival: Instant, present: Instant) {
+        let interval = self.frame_interval;
+        if interval.is_zero() {
+            return;
+        }
+        // The virtual vsync the frame started at: the last one not after its present.
+        let mut vsync = self.last_vsync_time;
+        while vsync + interval <= present {
+            vsync += interval;
+        }
+        while vsync > present {
+            match vsync.checked_sub(interval) {
+                Some(v) => vsync = v,
+                None => break,
+            }
+        }
+        let signed_ms = |t: Instant| -> f32 {
+            if t >= vsync {
+                t.saturating_duration_since(vsync).as_secs_f32() * 1000.0
+            } else {
+                -(vsync.saturating_duration_since(t).as_secs_f32() * 1000.0)
+            }
+        };
+        let log = &mut self.pose_choice_log;
+        log.matched_ms.push(signed_ms(matched_arrival));
+        if let Some(next) = self
+            .history_buffer
+            .iter()
+            .filter(|f| f.target_timestamp > target_timestamp)
+            .min_by_key(|f| f.target_timestamp)
+        {
+            log.next_ms.push(signed_ms(next.tracking_received));
+        }
+        if self.tracking_interval_s > 0.0
+            && log.last_target != Duration::ZERO
+            && target_timestamp > log.last_target
+        {
+            let step = (target_timestamp - log.last_target).as_secs_f64() / self.tracking_interval_s;
+            log.steps[(step.round() as usize).min(5)] += 1;
+        }
+        log.last_target = target_timestamp;
+
+        if log.last_log.elapsed() >= Duration::from_secs(5) && !log.matched_ms.is_empty() {
+            let pct = |v: &mut Vec<f32>, q: f32| -> f32 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                v[((v.len() as f32 * q) as usize).min(v.len() - 1)]
+            };
+            let (m5, m50, m95) = (
+                pct(&mut log.matched_ms, 0.05),
+                pct(&mut log.matched_ms, 0.5),
+                pct(&mut log.matched_ms, 0.95),
+            );
+            let (n5, n50, n95) = (
+                pct(&mut log.next_ms, 0.05),
+                pct(&mut log.next_ms, 0.5),
+                pct(&mut log.next_ms, 0.95),
+            );
+            let steps = log
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .map(|(i, n)| format!("{}{} {n}", i, if i == 5 { "+" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(", ");
+            info!(
+                "Pose choice: {} frames; their pose arrived {m5:.1} / {m50:.1} / {m95:.1} ms (p5/p50/p95) against the vsync that started the frame, the pose after it {n5:.1} / {n50:.1} / {n95:.1} ms; timestamp steps in tracking intervals of {:.2} ms: {}; vsync {:.2} ms after the arrival (extra {:.2} ms)",
+                log.matched_ms.len(),
+                self.tracking_interval_s * 1000.0,
+                if steps.is_empty() { "none".to_string() } else { steps },
+                (self.phase_lead_s + self.slow_stream_extra_lead_s()) * 1000.0,
+                self.slow_stream_extra_lead_s() * 1000.0,
+            );
+            let log = &mut self.pose_choice_log;
+            log.matched_ms.clear();
+            log.next_ms.clear();
+            log.steps = [0; 6];
+            log.last_log = Instant::now();
         }
     }
 

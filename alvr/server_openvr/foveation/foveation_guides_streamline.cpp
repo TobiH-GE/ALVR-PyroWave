@@ -98,12 +98,13 @@ int g_summaries = 0;
 
 // Under g_slMutex: the textures last named as depth (0), motion vectors (1), color to upscale
 // (2 here, Streamline's type 3) and type 53 (3 here: No Man's Sky tags it, 5376x2144, its role
-// unknown; recorded to find out), and the camera last set.
+// unknown; recorded to find out), the upscaled output (4, Streamline's type 4: the picture before
+// the HUD is drawn, for the HUD capture, foveation_hud_capture.cpp), and the camera last set.
 struct Seen {
     uint64_t image = 0;
     uint32_t layout = 0, width = 0, height = 0, format = 0;
 };
-const int kSeen = 4;
+const int kSeen = 5;
 Seen g_seen[kSeen];
 uint8_t g_lastConstants[kConstantsBytes] = {};
 
@@ -267,7 +268,7 @@ void ReportTags(const void* viewport, const void* tags, uint32_t count) {
         }
         SlResource resource = {};
         const bool haveResource = SafeCopy(&resource, tag.resource, sizeof(resource));
-        if (haveResource && (tag.type == 0 || tag.type == 1 || tag.type == 3 || tag.type == 53)) {
+        if (haveResource && (tag.type == 0 || tag.type == 1 || tag.type == 3 || tag.type == 4 || tag.type == 53)) {
             std::lock_guard<std::mutex> lock(g_slMutex);
             Seen& seen = g_seen[tag.type == 3 ? 2 : tag.type == 53 ? 3 : tag.type];
             seen.image = uint64_t(uintptr_t(resource.native));
@@ -969,8 +970,14 @@ int Hook_SetConstants(const void* constants, const void* frame, const void* view
     return g_setConstants(constants, frame, viewport);
 }
 
+// DLSS calls so far in any mode (the HUD capture takes a frame only when DLSS ran for it).
+std::atomic<uint64_t> g_dlssCalls { 0 };
+
 int Hook_Evaluate(uint32_t feature, const void* frame, const void** inputs, uint32_t count, void* commandBuffer) {
     ReportEvaluate(feature, inputs, count);
+    if (feature == 0) {
+        g_dlssCalls++;
+    }
     // DLSS of a Vulkan game (the device was noted, so the command buffer is Vulkan's).
     if (feature == 0 && commandBuffer != nullptr && g_device.load() != VK_NULL_HANDLE) {
         const uint64_t frame = ++g_upscales;
@@ -980,7 +987,11 @@ int Hook_Evaluate(uint32_t feature, const void* frame, const void** inputs, uint
             }
             RecordFrame(static_cast<VkCommandBuffer>(commandBuffer));
         }
-        RecordCells(static_cast<VkCommandBuffer>(commandBuffer), frame);
+        // The game's motion vectors as cells (parked with the streamer's use of them): only in the
+        // look-only mode, not while the hooks run for the HUD capture.
+        if (GuidesOnly()) {
+            RecordCells(static_cast<VkCommandBuffer>(commandBuffer), frame);
+        }
     }
     return g_evaluate(feature, frame, inputs, count, commandBuffer);
 }
@@ -1002,7 +1013,27 @@ bool HookExport(HMODULE module, const char* name, void* detour, T& original) {
 
 } // namespace
 
-// From GuidesTick in the look-only mode, every five seconds.
+uint64_t GuidesDlssCalls() {
+    return g_dlssCalls.load();
+}
+
+// The upscaled color last named to Streamline (its type 4), for the HUD capture: false when none was.
+bool GuidesUpscaled(uint64_t& image, uint32_t& layout, uint32_t& width, uint32_t& height, uint32_t& format) {
+    std::lock_guard<std::mutex> lock(g_slMutex);
+    const Seen& seen = g_seen[4];
+    if (seen.image == 0 || seen.width == 0 || seen.height == 0) {
+        return false;
+    }
+    image = seen.image;
+    layout = seen.layout;
+    width = seen.width;
+    height = seen.height;
+    format = seen.format;
+    return true;
+}
+
+// From GuidesTick in the look-only mode, every five seconds, and from the HUD capture while the
+// streamer wants it (the hooks then only note the textures).
 void GuidesStreamlineTick() {
     if (!g_hooksTried) {
         const HMODULE streamline = GetModuleHandleA("sl.interposer.dll");
@@ -1307,6 +1338,12 @@ void GuidesLoop() {
 namespace fov {
 // The 32 bit DLL: no game with Streamline there.
 void GuidesStreamlineTick() {
+}
+bool GuidesUpscaled(uint64_t&, uint32_t&, uint32_t&, uint32_t&, uint32_t&) {
+    return false;
+}
+uint64_t GuidesDlssCalls() {
+    return 0;
 }
 void GuidesSubmit(vr::EVREye, const vr::Texture_t*) {
 }
